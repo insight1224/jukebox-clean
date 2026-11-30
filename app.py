@@ -5528,9 +5528,7 @@ def build_friday_reset_occurrences():
     today = datetime.now(FRIDAY_RESET_TIMEZONE).date()
 
     calendar_start = min(today, FRIDAY_RESET_START_DATE)
-    calendar_end = today + timedelta(
-        days=FRIDAY_RESET_CALENDAR_MONTHS * 31
-    )
+    calendar_end = date(2026, 11, 20)
 
     occurrence_date = FRIDAY_RESET_START_DATE
     occurrences = []
@@ -5803,7 +5801,7 @@ Scorpio season is lit as we also celebrate birthday weekend with two queens. Com
     {
         "id": 6,
         "name": "The Friday Reset",
-        "status": "upcoming",
+        "status": "past",
         "flyer": "/static/images/friday-reset.png",
         "description": """The Jukebox Lounge NC + The Situation present The Friday Reset — a grown, laid-back Friday night link-up to clock out, chill, and vibe out after the workweek.
 
@@ -5881,7 +5879,7 @@ Limited availability. Secure your tickets early!""",
     {
         "id": 8,
         "name": "Battle of the DJs Part 4",
-        "status": "upcoming",
+        "status": "past",
         "flyer": "/static/images/battle-part4.png",
         "description": (
             "Jukebox Lounge NC presents Battle of the DJs Part 4 — "
@@ -5923,7 +5921,7 @@ Limited availability. Secure your tickets early!""",
     {
         "id": 9,
         "name": "The Saturday Spin — The Jukebox Takeover",
-        "status": "upcoming",
+        "status": "past",
         "flyer": "/static/images/saturday-spin.png",
         "description": (
             "Jukebox Lounge NC presents The Saturday Spin — "
