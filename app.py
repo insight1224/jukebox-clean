@@ -11035,6 +11035,9 @@ def build_event_ticket_catalog(event, event_date=None):
 
             remaining = max(0, capacity - sold - active_reservations)
 
+            if event["name"] == "Quiet Storm Live — Neo Soul Meets R&B" and ticket["key"] == "vip":
+                remaining = 0
+
             if (
                 event.get("name") in (
                     "Battle of the DJs Part Two",
@@ -12283,6 +12286,9 @@ def event_detail(event_name):
         sold = int(cursor.fetchone()[0] or 0)
 
         remaining = max(0, quantity - sold)
+
+        if event["name"] == "Quiet Storm Live — Neo Soul Meets R&B" and key == "vip":
+            remaining = 0
         if (
             event["name"] in (
                 "Battle of the DJs Part Two",
