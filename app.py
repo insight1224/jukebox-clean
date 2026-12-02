@@ -5842,27 +5842,27 @@ Ages 30+.""",
         "id": 7,
         "name": "Quiet Storm Live — Neo Soul Meets R&B",
         "status": "upcoming",
-        "flyer": "/static/images/quiet-storm-new.png",
-        "description": """The Jukebox Lounge NC presents Quiet Storm Live at The Situation — an intimate, grown-and-sexy evening of live Neo Soul and R&B featuring Jenelle 4Real and Devin D, with live music by Vibe Band Muzik.""",
+        "flyer": "/static/images/quiet-storm-december-2026.jpg",
+        "description": """The Jukebox Lounge NC presents Quiet Storm Live at Pour & Sip Social Lounge — an intimate, grown-and-sexy evening of live Neo Soul and R&B featuring Jenelle 4Real and Devin D, with live music by Vibe Band Muzik.""",
         "description_long": """Experience an intimate evening of soulful sounds, smooth R&B, and unforgettable live music.
 
-The Jukebox Lounge NC presents Quiet Storm Live, featuring Jenelle 4Real and Devin D, backed by Vibe Band Muzik, at The Situation in Durham.
+The Jukebox Lounge NC presents Quiet Storm Live, featuring Jenelle 4Real and Devin D, backed by Vibe Band Muzik, at Pour & Sip Social Lounge in Durham.
 
 Whether you're planning a date night, coming with friends, or simply looking to unwind, enjoy a grown-and-sexy atmosphere filled with live music and great vibes.
 
 General Admission Presale: $20.
 Two couch seating sections are available for $125 each, accommodating up to three guests per section.
 
-One exclusive VIP booth is available for $150, accommodating up to five guests.
+The exclusive VIP booth ($150, accommodating up to five guests) is SOLD OUT.
 
 Limited availability. Secure your tickets early!""",
         "ticket_link": "",
         "event_datetime": "Saturday, December 12, 2026",
-        "location": "The Situation — 2102 Angier Ave, Durham, NC 27703",
+        "location": "Pour & Sip Social Lounge — 701 W Main St, Ste 123, Durham, NC 27701",
         "time": "Doors 7:00 PM • Show 8:00 PM",
         "doors": "7:00 PM",
         "ticket_label": "$20 Presale • $125 Couch Seating • $150 VIP Booth",
-        "map_link": "https://www.google.com/maps/search/?api=1&query=2102+Angier+Ave+Durham+NC+27703",
+        "map_link": "https://www.google.com/maps/search/?api=1&query=701+W+Main+St%2C+Ste+123%2C+Durham%2C+NC+27701",
         "early_link": "",
         "ga_link": "",
         "vip_link": "",
