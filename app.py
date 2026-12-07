@@ -794,6 +794,19 @@ def init_db():
     ON part4_ticket_reservations(status, expires_at)
     """)
 
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS quiet_storm_room_reservations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        order_number TEXT NOT NULL UNIQUE,
+        ticket_type TEXT NOT NULL DEFAULT 'private_room',
+        quantity INTEGER NOT NULL CHECK(quantity = 1),
+        status TEXT NOT NULL DEFAULT 'Held',
+        square_payment_link_id TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+
     # Saturday Spin inventory reservations.
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS saturday_spin_reservations (
@@ -1032,6 +1045,7 @@ def init_db():
             ("General Admission", 1),
             ("Couch Seating", 3),
             ("VIP Booth", 5),
+            ("VIP Private Room Experience", 15),
         ],
         "The Saturday Spin — The Jukebox Takeover": [
             ("Flash Sale General Admission", 1),
@@ -1265,6 +1279,7 @@ def init_db():
 
     # SEED TICKETS
     tickets = [
+        ("Quiet Storm Live — Neo Soul Meets R&B", "VIP Private Room Experience", 350, 1),
         ("Battle of the DJs Part 4", "Flash Sale General Admission", 10, 340),
         ("Battle of the DJs Part 4", "Early Bird", 15, 30),
         ("Battle of the DJs Part 4", "General Admission", 18, 340),
@@ -5854,6 +5869,7 @@ General Admission Presale: $20.
 Two couch seating sections are available for $125 each, accommodating up to three guests per section.
 
 The exclusive VIP booth ($150, accommodating up to five guests) is SOLD OUT.
+The VIP Private Room Experience is $350 total for up to 15 guests, with a dedicated staffing crew and a great view of the live band.
 
 Limited availability. Secure your tickets early!""",
         "ticket_link": "",
@@ -5861,7 +5877,7 @@ Limited availability. Secure your tickets early!""",
         "location": "Pour & Sip Social Lounge — 701 W Main St, Ste 123, Durham, NC 27701",
         "time": "Doors 7:00 PM • Show 8:00 PM",
         "doors": "7:00 PM",
-        "ticket_label": "$20 Presale • $125 Couch Seating • $150 VIP Booth",
+        "ticket_label": "$20 Presale • $125 Couch Seating • $150 VIP Booth • $350 VIP Private Room",
         "map_link": "https://www.google.com/maps/search/?api=1&query=701+W+Main+St%2C+Ste+123%2C+Durham%2C+NC+27701",
         "early_link": "",
         "ga_link": "",
@@ -5871,7 +5887,8 @@ Limited availability. Secure your tickets early!""",
         "tickets": {
             "ga": {"price": 20, "sold": 0, "size": 75},
             "vip": {"price": 150, "sold": 0, "size": 1},
-            "couch": {"price": 125, "sold": 0, "size": 2}
+            "couch": {"price": 125, "sold": 0, "size": 2},
+            "private_room": {"price": 350, "sold": 0, "size": 1}
         }
     },
 
@@ -10149,6 +10166,7 @@ def square_webhook():
                     "Battle of the DJs Part 4": "part4_ticket_reservations",
                     "The Saturday Spin — The Jukebox Takeover": "saturday_spin_reservations",
                     "The Friday Reset": "friday_reset_reservations",
+                    "Quiet Storm Live — Neo Soul Meets R&B": "quiet_storm_room_reservations",
                 }
                 try:
                     created_ids = create_tickets_from_ticket_order(
@@ -10746,6 +10764,12 @@ def build_event_ticket_catalog(event, event_date=None):
                     "accommodating up to five guests."
                 ),
             },
+            {
+                "key": "private_room",
+                "name": "VIP Private Room Experience",
+                "display_name": "VIP Private Room Experience — Up to 15 Guests",
+                "description": 'Elevate your Quiet Storm experience with an exclusive private room for you and your guests. Enjoy comfortable seating for up to 15 guests, a dedicated staffing crew, and an exceptional view of the live band while indulging in an intimate evening of Neo Soul and R&B.',
+            },
         ]
 
     # Friday Reset $5 Flash Sale — November 20 only.
@@ -10892,6 +10916,17 @@ def build_event_ticket_catalog(event, event_date=None):
             sold = int(cursor.fetchone()[0] or 0)
 
             active_reservations = 0
+            if (
+                event["name"] == "Quiet Storm Live — Neo Soul Meets R&B"
+                and ticket["key"] == "private_room"
+            ):
+                cursor.execute("""
+                    SELECT COUNT(*)
+                    FROM quiet_storm_room_reservations
+                    WHERE status = 'Held'
+                """)
+                active_reservations = int(cursor.fetchone()[0] or 0)
+
             if event.get("name") in (
                 "Battle of the DJs Part 4",
                 "The Saturday Spin — The Jukebox Takeover",
@@ -11171,11 +11206,13 @@ def ticket_order_complete():
                             "Battle of the DJs Part 4",
                             "The Saturday Spin — The Jukebox Takeover",
                             "The Friday Reset",
+                            "Quiet Storm Live — Neo Soul Meets R&B",
                         ):
                             reservation_table = {
                                 "Battle of the DJs Part 4": "part4_ticket_reservations",
                                 "The Saturday Spin — The Jukebox Takeover": "saturday_spin_reservations",
                                 "The Friday Reset": "friday_reset_reservations",
+                                "Quiet Storm Live — Neo Soul Meets R&B": "quiet_storm_room_reservations",
                             }[ticket_order["event_name"]]
                             cursor.execute(
                                 f"""
@@ -11517,6 +11554,44 @@ def ticket_checkout_create(event_name):
     cursor = conn.cursor()
 
     try:
+        if event["name"] == "Quiet Storm Live — Neo Soul Meets R&B":
+            room_requested = sum(
+                ticket["quantity"]
+                for ticket in validated_tickets
+                if ticket["key"] == "private_room"
+            )
+
+            if room_requested:
+                cursor.execute("BEGIN IMMEDIATE")
+
+                cursor.execute("""
+                    SELECT COUNT(*)
+                    FROM event_tickets
+                    WHERE event_name = ?
+                      AND ticket_type = ?
+                      AND UPPER(COALESCE(payment_id, '')) NOT LIKE 'FREE_TEST_%'
+                      AND UPPER(COALESCE(payment_id, '')) NOT LIKE 'TEST_%'
+                """, (event["name"], "VIP Private Room Experience"))
+
+                sold = int(cursor.fetchone()[0] or 0)
+
+                cursor.execute("""
+                    SELECT COUNT(*)
+                    FROM quiet_storm_room_reservations
+                    WHERE status = 'Held'
+                """)
+
+                held = int(cursor.fetchone()[0] or 0)
+
+                if room_requested != 1 or sold + held >= 1:
+                    raise ValueError("The VIP Private Room is no longer available.")
+
+                cursor.execute("""
+                    INSERT INTO quiet_storm_room_reservations
+                        (order_number, quantity, status)
+                    VALUES (?, 1, 'Held')
+                """, (order_number,))
+
         if event["name"] in (
             "Battle of the DJs Part 4",
             "The Saturday Spin — The Jukebox Takeover",
@@ -11526,6 +11601,7 @@ def ticket_checkout_create(event_name):
                 "Battle of the DJs Part 4": "part4_ticket_reservations",
                 "The Saturday Spin — The Jukebox Takeover": "saturday_spin_reservations",
                 "The Friday Reset": "friday_reset_reservations",
+                "Quiet Storm Live — Neo Soul Meets R&B": "quiet_storm_room_reservations",
             }[event["name"]]
             cursor.execute("BEGIN IMMEDIATE")
 
@@ -11977,6 +12053,18 @@ def ticket_checkout_create(event_name):
         square_data = {}
 
     if not square_response.ok:
+        if (
+            event["name"] == "Quiet Storm Live — Neo Soul Meets R&B"
+            and square_response.status_code in (400, 401, 403, 404, 422)
+        ):
+            cursor.execute("""
+                UPDATE quiet_storm_room_reservations
+                SET status = 'Released',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE order_number = ?
+                  AND status = 'Held'
+            """, (order_number,))
+
         cursor.execute(
             """
             UPDATE ticket_orders
@@ -12058,11 +12146,13 @@ def ticket_checkout_create(event_name):
         "Battle of the DJs Part 4",
         "The Saturday Spin — The Jukebox Takeover",
         "The Friday Reset",
+        "Quiet Storm Live — Neo Soul Meets R&B",
     ):
         reservation_table = {
             "Battle of the DJs Part 4": "part4_ticket_reservations",
             "The Saturday Spin — The Jukebox Takeover": "saturday_spin_reservations",
             "The Friday Reset": "friday_reset_reservations",
+            "Quiet Storm Live — Neo Soul Meets R&B": "quiet_storm_room_reservations",
         }[event["name"]]
         cursor.execute(
             f"""
@@ -12205,6 +12295,7 @@ def event_detail(event_name):
             ("General Admission", "ga"),
             ("Couch Seating", "couch"),
             ("VIP Booth", "vip"),
+            ("VIP Private Room Experience", "private_room"),
         ]
     elif event["name"] == "Battle of the DJs Part 4":
         canonical = [
@@ -12286,6 +12377,19 @@ def event_detail(event_name):
         sold = int(cursor.fetchone()[0] or 0)
 
         remaining = max(0, quantity - sold)
+
+        if (
+            event["name"] == "Quiet Storm Live — Neo Soul Meets R&B"
+            and key == "private_room"
+        ):
+            cursor.execute("""
+                SELECT COUNT(*)
+                FROM quiet_storm_room_reservations
+                WHERE status = 'Held'
+            """)
+            held = int(cursor.fetchone()[0] or 0)
+            remaining = max(0, min(quantity, 1) - sold - held)
+
 
         if event["name"] == "Quiet Storm Live — Neo Soul Meets R&B" and key == "vip":
             remaining = 0
