@@ -4963,7 +4963,8 @@ def square_payment_is_merch(payment):
         name = ((item or {}).get("name") or "").strip().lower()
         if not name:
             continue
-        if any(hint in name for hint in hints):
+        import re
+        if any(re.search(r"\b" + re.escape(hint) + r"\b", name) for hint in hints):
             return True
         if any(product_name and product_name in name for product_name in catalog_names):
             return True
