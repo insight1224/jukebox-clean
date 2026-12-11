@@ -1542,6 +1542,21 @@
       }
     }
 
+    // Filter guests within the current event's check-in panel.
+    document.querySelectorAll(".checkin-preview").forEach((panel) => {
+      const search = panel.querySelector('input[type="text"]');
+      if (!search) return;
+
+      search.addEventListener("input", () => {
+        const query = search.value.trim().toLowerCase();
+
+        panel.querySelectorAll(".checkin-guest").forEach((card) => {
+          const content = card.textContent.toLowerCase().replace(/\\s+/g, " ");
+          card.style.display = content.includes(query) ? "" : "none";
+        });
+      });
+    });
+
     document.querySelectorAll(".checkin-guest").forEach((card) => {
       updateCheckinGuestCard(card, Number(card.getAttribute("data-checked-in") || 0));
 
