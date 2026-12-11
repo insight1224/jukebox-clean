@@ -5805,6 +5805,93 @@ def ensure_membership_columns(cursor):
                 )
 
 
+def recover_paid_website_order(cursor, website_order, payment):
+    payment_id = payment["id"]
+    amount = payment["amount_money"]["amount"]
+    expected = int(website_order.get("total_ticket_quantity") or 0)
+
+    if expected < 1:
+        raise ValueError("Invalid website ticket quantity")
+
+    if int((payment.get("refunded_money") or {}).get("amount") or 0):
+        raise ValueError("Refunded payment requires review")
+
+    if payment.get("refund_ids"):
+        raise ValueError("Payment has refunds requiring review")
+
+    if str(website_order.get("order_status") or "").lower() not in (
+        "new", "confirmed"
+    ):
+        raise ValueError("Website order status requires review")
+
+    verify_website_payment_total(website_order, payment)
+
+    cursor.execute("""
+        SELECT category FROM square_payment_log
+        WHERE payment_id = ?
+    """, (payment_id,))
+
+    logged = cursor.fetchone()
+
+    if logged and logged[0] != "ticket":
+        raise ValueError("Conflicting payment classification")
+
+    if square_payment_recorded_as_door_revenue(cursor, payment_id):
+        raise ValueError("Payment already recorded as door revenue")
+
+    cursor.execute("""
+        SELECT COUNT(*) FROM event_tickets
+        WHERE payment_id = ? OR payment_id LIKE ?
+    """, (payment_id, payment_id + ":%"))
+
+    if cursor.fetchone()[0]:
+        raise ValueError("Existing tickets require reconciliation")
+
+    # Initially restrict automatic recovery to Quiet Storm GA orders.
+    if website_order.get("event_name") != "Quiet Storm Live — Neo Soul Meets R&B":
+        raise ValueError("Event requires fulfillment review")
+
+    selections = json.loads(website_order.get("tickets_json") or "[]")
+
+    if not selections or any(
+        item.get("name") != "General Admission"
+        for item in selections
+    ):
+        raise ValueError("Reserved seating requires fulfillment review")
+
+    created = create_tickets_from_ticket_order(
+        cursor, website_order, payment
+    )
+
+    cursor.execute("""
+        SELECT COUNT(*), COALESCE(SUM(amount_cents), 0)
+        FROM event_tickets
+        WHERE payment_id = ? OR payment_id LIKE ?
+    """, (payment_id, payment_id + ":%"))
+
+    count, total = cursor.fetchone()
+
+    if count != expected or total != amount:
+        raise ValueError("Recovered ticket totals do not match payment")
+
+    cursor.execute("""
+        UPDATE ticket_orders
+        SET square_payment_id = ?,
+            payment_status = 'Paid',
+            order_status = 'Confirmed',
+            paid_at = COALESCE(paid_at, CURRENT_TIMESTAMP),
+            tickets_created_at = COALESCE(
+                tickets_created_at, CURRENT_TIMESTAMP
+            )
+        WHERE id = ?
+    """, (payment_id, website_order["id"]))
+
+    if cursor.rowcount != 1:
+        raise ValueError("Website order update failed")
+
+    return created
+
+
 def sync_square_payments(limit=0, full_resync=False, include_diagnostics=False, dry_run=False, full_history=None, reason="manual"):
     square_clear_order_cache()
     if full_history is None:
@@ -5885,6 +5972,52 @@ def sync_square_payments(limit=0, full_resync=False, include_diagnostics=False, 
             continue
 
         amount_cents = int(payment.get("amount_money", {}).get("amount") or 0)
+
+        website_order = find_website_ticket_order(cursor, payment)
+
+        if website_order and str(
+            website_order.get("payment_status") or ""
+        ).strip().lower() == "awaiting payment":
+
+            if dry_run:
+                counts["unmatched"] += 1
+                continue
+
+            conn.execute("BEGIN IMMEDIATE")
+
+            website_order = find_website_ticket_order(cursor, payment)
+
+            if not website_order:
+                raise ValueError("Website order disappeared")
+
+            if str(
+                website_order.get("payment_status") or ""
+            ).strip().lower() == "paid":
+                conn.commit()
+                counts["duplicates"] += 1
+                continue
+
+            if str(
+                website_order.get("payment_status") or ""
+            ).strip().lower() != "awaiting payment":
+                raise ValueError("Website order status changed")
+
+            recovered = recover_paid_website_order(
+                cursor, website_order, payment
+            )
+
+            conn.commit()
+
+            counts["processed"] += 1
+            counts["tickets"] += 1
+
+            square_log(
+                f"Recovered website order "
+                f"{website_order['order_number']}: "
+                f"{len(recovered)} tickets"
+            )
+
+            continue
 
         if already_logged_payment(cursor, payment_id):
             if not dry_run:
