@@ -953,6 +953,32 @@ def init_db():
     ensure_column("event_tickets", "refund_requested_at", "TEXT")
     ensure_column("event_tickets", "refunded_at", "TEXT")
 
+    # Mixed-payment ticket email delivery tracking.
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS mixed_ticket_email_claims (
+        ticket_id TEXT PRIMARY KEY,
+        payment_id TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (status IN (
+                'pending', 'sending', 'sent',
+                'failed', 'needs_review'
+            )),
+        claim_token TEXT,
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        claimed_at TEXT,
+        sent_at TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+
+    cursor.execute("""
+    CREATE INDEX IF NOT EXISTS idx_mixed_ticket_email_payment
+    ON mixed_ticket_email_claims (payment_id, status)
+    """)
+
+
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS ticket_refunds (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1657,7 +1683,7 @@ def send_email(subject, body, to_email):
         msg["From"] = email_address
         msg["To"] = to_email
 
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=10) as smtp:
             smtp.login(email_address, email_password)
             smtp.send_message(msg)
         print("Email sent ✔")
@@ -3167,7 +3193,7 @@ def parse_square_payment(webhook_payload):
     return payment, payment_id, amount_cents, note_blob, email, status
 
 
-def create_ticket_from_square_payment(cursor, payment, amount_cents, email):
+def create_ticket_from_square_payment(cursor, payment, amount_cents, email, selected_items=None):
     print("[ticket-create] called")
     payment_id = (payment.get("id") or "").strip()
     event_name = normalize_event_name(event_name_from_payment(payment))
@@ -3190,13 +3216,21 @@ def create_ticket_from_square_payment(cursor, payment, amount_cents, email):
     created_ticket_ids = []
     paid_at = (payment.get("created_at") or payment.get("updated_at") or "").strip() or None
 
-    order = square_retrieve_order((payment.get("order_id") or "").strip())
-    line_items = order.get("line_items", []) if isinstance(order, dict) else []
+    if selected_items is None:
+        order = square_retrieve_order((payment.get("order_id") or "").strip())
+        line_items = order.get("line_items", []) if isinstance(order, dict) else []
+    else:
+        line_items = selected_items
+        if not line_items:
+            return []
 
     if line_items:
         next_index = 0
         for item in line_items:
-            mapping = square_mapping_for_line_item(cursor, item, payment)
+            if selected_items is not None:
+                mapping = square_mapping_for_mixed_line_item(cursor, item)
+            else:
+                mapping = square_mapping_for_line_item(cursor, item, payment)
             line_event_name = event_name
 
             if mapping:
@@ -3205,6 +3239,10 @@ def create_ticket_from_square_payment(cursor, payment, amount_cents, email):
                 print(f"[ticket-create] mapped by Square setup: {mapping}")
             else:
                 ticket_name = line_item_ticket_name(item)
+
+            if selected_items is not None:
+                if not mapping or not mapping.get("event_name") or not ticket_name:
+                    raise ValueError("Mixed payment requires explicit ticket mapping")
 
             if not ticket_name:
                 continue
@@ -3220,6 +3258,21 @@ def create_ticket_from_square_payment(cursor, payment, amount_cents, email):
                 except Exception:
                     unit_amount_cents = int(amount_cents or 0) // max(1, quantity)
 
+            remainder_cents = 0
+
+            if selected_items is not None:
+                raw_quantity = str(item.get("quantity", "")).strip()
+
+                if not raw_quantity.isdigit() or int(raw_quantity) != quantity or quantity < 1:
+                    raise ValueError("Invalid mixed-payment ticket quantity")
+
+                if type(total_money) is not int or total_money < 0:
+                    raise ValueError("Invalid mixed-payment ticket amount")
+
+                unit_amount_cents, remainder_cents = divmod(
+                    total_money, quantity
+                )
+
             if not line_event_name:
                 print(f"[ticket-create] unmapped line item saved for payment {payment_id}")
                 log_unmapped_square_payment(
@@ -3233,13 +3286,18 @@ def create_ticket_from_square_payment(cursor, payment, amount_cents, email):
                 continue
 
             print(f"Creating {quantity} tickets for payment {payment_id}")
-            for _ in range(quantity):
+            for unit_index in range(quantity):
+                ticket_amount_cents = unit_amount_cents + (
+                    1 if unit_index < remainder_cents else 0
+                )
                 ticket_id = generate_ticket(payment_id, next_index)
                 payment_ref = f"{payment_id}:{next_index}"
                 next_index += 1
 
                 cursor.execute("SELECT 1 FROM event_tickets WHERE ticket_id = ?", (ticket_id,))
                 if cursor.fetchone():
+                    if selected_items is not None:
+                        raise ValueError("Duplicate mixed-payment ticket")
                     continue
 
                 checkin_url = f"{base_url}/checkin/{ticket_id}"
@@ -3260,7 +3318,7 @@ def create_ticket_from_square_payment(cursor, payment, amount_cents, email):
                             full_name,
                             buyer_email.lower(),
                             ticket_name,
-                            int(unit_amount_cents or 0),
+                            int(ticket_amount_cents or 0),
                             ticket_id,
                             payment_ref,
                             checkin_url,
@@ -3272,11 +3330,17 @@ def create_ticket_from_square_payment(cursor, payment, amount_cents, email):
                     created_ticket_ids.append(ticket_id)
                 except Exception as exc:
                     print(f"[ticket-create] insert failed: {exc}")
+                    if selected_items is not None:
+                        raise
 
         if created_ticket_ids:
-            cursor.connection.commit()
+            if selected_items is None:
+                cursor.connection.commit()
             print(f"[ticket-create] insert success ticket_ids={created_ticket_ids}")
             return created_ticket_ids
+
+    if selected_items is not None:
+        return created_ticket_ids
 
     payment_mapping = square_mapping_for_payment(cursor, payment)
 
@@ -3374,6 +3438,18 @@ def recover_missing_tickets(cursor):
             continue
         amount_cents = int(payment.get("amount_money", {}).get("amount") or 0)
         email = (payment.get("buyer_email_address") or "").strip()
+        mixed_result = process_mixed_square_payment(
+            cursor, payment, amount_cents, email
+        )
+
+        if mixed_result is not None:
+            if mixed_result["status"] == "duplicate":
+                log_unmapped_square_payment(
+                    cursor, payment, amount_cents, email,
+                    reason="Mixed payment: Existing payment requires recovery review"
+                )
+            continue
+
         created = create_ticket_from_square_payment(cursor, payment, amount_cents, email) or []
         created_total += len(created)
     return created_total
@@ -4116,13 +4192,13 @@ def square_retrieve_order(order_id):
         with urlrequest.urlopen(req, timeout=20) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
             order = payload.get("order", {}) or {}
-            _square_order_cache[order_id] = order
+            if order:
+                _square_order_cache[order_id] = order
             return order
     except urlerror.HTTPError as exc:
         square_log(f"order {order_id} HTTP {exc.code}")
     except Exception as exc:
         square_log(f"order {order_id} error: {exc}")
-    _square_order_cache[order_id] = {}
     return {}
 
 
@@ -4814,6 +4890,44 @@ def square_mapping_for_line_item(cursor, item, payment=None):
     return None
 
 
+def square_mapping_for_mixed_line_item(cursor, item):
+    candidates = square_mapping_candidates_for_line_item(item)
+
+    if not candidates:
+        return None
+
+    cursor.execute("""
+        SELECT event_name, square_item_name, ticket_type
+        FROM event_square_mappings
+    """)
+
+    matches = set()
+
+    for row in cursor.fetchall():
+        event_name = (row[0] or "").strip()
+        identifier = (row[1] or "").strip().lower()
+        ticket_type = (row[2] or "").strip()
+
+        if identifier and identifier in candidates:
+            if not event_name or not ticket_type:
+                raise ValueError("Incomplete mixed-payment ticket mapping")
+
+            matches.add((event_name, ticket_type))
+
+    if len(matches) > 1:
+        raise ValueError("Conflicting mixed-payment ticket mappings")
+
+    if not matches:
+        return None
+
+    event_name, ticket_type = next(iter(matches))
+
+    return {
+        "event_name": event_name,
+        "ticket_type": ticket_type,
+    }
+
+
 def square_mapping_for_payment(cursor, payment):
     payment = payment or {}
 
@@ -4946,32 +5060,46 @@ def extract_quantity_from_payment(payment):
 
 
 
+def square_line_item_is_merch(item, catalog_names):
+    import re
+
+    name = ((item or {}).get("name") or "").strip().lower()
+
+    if not name:
+        return False
+
+    hints = ("shirt", "tee", "t-shirt", "tshirt", "hoodie", "merch")
+
+    if any(re.search(r"\b" + re.escape(hint) + r"\b", name) for hint in hints):
+        return True
+
+    return any(product_name and product_name in name for product_name in catalog_names)
+
+
 def square_payment_is_merch(payment):
     order = square_retrieve_order((payment.get("order_id") or "").strip())
     line_items = order.get("line_items", []) if isinstance(order, dict) else []
+
     if not line_items:
         return False
 
     catalog_names = []
     try:
-        catalog_names = [item["name"].strip().lower() for item in get_merch_catalog() if item.get("name")]
+        catalog_names = [
+            item["name"].strip().lower()
+            for item in get_merch_catalog()
+            if item.get("name")
+        ]
     except Exception:
         catalog_names = []
 
-    hints = ("shirt", "tee", "t-shirt", "tshirt", "hoodie", "merch")
-    for item in line_items:
-        name = ((item or {}).get("name") or "").strip().lower()
-        if not name:
-            continue
-        import re
-        if any(re.search(r"\b" + re.escape(hint) + r"\b", name) for hint in hints):
-            return True
-        if any(product_name and product_name in name for product_name in catalog_names):
-            return True
-    return False
+    return any(
+        square_line_item_is_merch(item, catalog_names)
+        for item in line_items
+    )
 
 
-def record_square_merch_order(cursor, payment, amount_cents, email):
+def record_square_merch_order(cursor, payment, amount_cents, email, selected_items=None):
     """Save a Square shirt sale once. Re-syncing the same payment does not add another order."""
     payment_id = (payment.get("id") or "").strip()
     if not payment_id:
@@ -4984,8 +5112,13 @@ def record_square_merch_order(cursor, payment, amount_cents, email):
     if cursor.fetchone():
         return False
 
-    order = square_retrieve_order((payment.get("order_id") or "").strip())
-    line_items = order.get("line_items", []) if isinstance(order, dict) else []
+    if selected_items is None:
+        order = square_retrieve_order((payment.get("order_id") or "").strip())
+        line_items = order.get("line_items", []) if isinstance(order, dict) else []
+    else:
+        line_items = selected_items
+        if not line_items:
+            return False
     cart = []
     for item in line_items:
         name = ((item or {}).get("name") or "Shirt").strip()
@@ -5044,7 +5177,164 @@ def record_square_merch_order(cursor, payment, amount_cents, email):
     return True
 
 
+def process_mixed_square_payment(cursor, payment, amount_cents, email, dry_run=False):
+    payment_id = (payment.get("id") or "").strip()
+
+    order_id = (payment.get("order_id") or "").strip()
+    order = square_retrieve_order(order_id)
+    items = order.get("line_items", []) if isinstance(order, dict) else []
+
+    if order_id and not items:
+        raise RuntimeError(
+            f"Square order {order_id} has unavailable line items; "
+            "payment classification deferred"
+        )
+
+    catalog_names = [
+        item["name"].strip().lower()
+        for item in get_merch_catalog()
+        if item.get("name")
+    ]
+
+    merch_items = []
+    ticket_items = []
+
+    for item in items:
+        if square_line_item_is_merch(item, catalog_names):
+            merch_items.append(item)
+        else:
+            ticket_items.append(item)
+
+    if not merch_items or not ticket_items:
+        return None
+
+    if not payment_id:
+        raise ValueError("Missing mixed-payment ID")
+
+    cursor.execute("SAVEPOINT mixed_square_payment")
+
+    try:
+        if already_logged_payment(cursor, payment_id):
+            cursor.execute("RELEASE SAVEPOINT mixed_square_payment")
+            return {"status": "duplicate"}
+
+        cursor.execute("""
+            SELECT 1 FROM merch_orders
+            WHERE square_payment_id = ?
+        """, (payment_id,))
+
+        if cursor.fetchone():
+            raise ValueError("Existing merchandise allocation")
+
+        cursor.execute("""
+            SELECT 1 FROM event_tickets
+            WHERE payment_id = ?
+               OR substr(payment_id, 1, length(?) + 1) = ? || ':'
+        """, (payment_id, payment_id, payment_id))
+
+        if cursor.fetchone():
+            raise ValueError("Existing ticket allocation")
+
+        def item_amount(item):
+            amount = (item.get("total_money") or {}).get("amount")
+            quantity = str(item.get("quantity", "")).strip()
+
+            if type(amount) is not int or amount < 0:
+                raise ValueError("Invalid line-item amount")
+
+            if not quantity.isdigit() or int(quantity) < 1:
+                raise ValueError("Invalid line-item quantity")
+
+            return amount
+
+        merch_cents = sum(item_amount(item) for item in merch_items)
+        ticket_cents = sum(item_amount(item) for item in ticket_items)
+
+        if merch_cents + ticket_cents != amount_cents:
+            raise ValueError("Line-item totals do not match payment")
+
+        for item in merch_items:
+            if square_mapping_for_mixed_line_item(cursor, item):
+                raise ValueError("Item matches both merchandise and ticket")
+
+        for item in ticket_items:
+            if not square_mapping_for_mixed_line_item(cursor, item):
+                raise ValueError("Unknown non-merchandise item")
+
+        if dry_run:
+            cursor.execute("RELEASE SAVEPOINT mixed_square_payment")
+            return {
+                "status": "processed",
+                "merch_cents": merch_cents,
+                "ticket_cents": ticket_cents,
+                "ticket_ids": [],
+            }
+
+        saved = record_square_merch_order(
+            cursor, payment, merch_cents, email,
+            selected_items=merch_items
+        )
+
+        if not saved:
+            raise ValueError("Merchandise allocation failed")
+
+        ticket_ids = create_ticket_from_square_payment(
+            cursor, payment, ticket_cents, email,
+            selected_items=ticket_items
+        )
+
+        expected_quantity = sum(
+            int(item["quantity"]) for item in ticket_items
+        )
+
+        if len(ticket_ids) != expected_quantity:
+            raise ValueError("Ticket allocation incomplete")
+
+        tip_cents = int(
+            (payment.get("tip_money") or {}).get("amount") or 0
+        )
+
+        log_square_payment(
+            cursor, payment_id, "mixed",
+            amount_cents, tip_cents
+        )
+
+        cursor.execute("RELEASE SAVEPOINT mixed_square_payment")
+
+        return {
+            "status": "processed",
+            "merch_cents": merch_cents,
+            "ticket_cents": ticket_cents,
+            "ticket_ids": ticket_ids,
+        }
+
+    except Exception as exc:
+        cursor.execute("ROLLBACK TO SAVEPOINT mixed_square_payment")
+        cursor.execute("RELEASE SAVEPOINT mixed_square_payment")
+
+        if not isinstance(exc, ValueError):
+            raise
+
+        if not dry_run:
+            log_unmapped_square_payment(
+                cursor, payment, amount_cents, email,
+                "Mixed payment: " + str(exc)
+            )
+
+        return {"status": "review"}
+
+
 def apply_square_refund_to_merch(cursor, refund):
+
+    mixed_payment_id = str(
+        (refund or {}).get("payment_id") or ""
+    ).strip()
+
+    if mixed_payment_id and square_payment_requires_mixed_refund_review(
+        cursor, mixed_payment_id
+    ):
+        return False
+
     payment_id = str((refund or {}).get("payment_id") or "").strip()
     status = str((refund or {}).get("status") or "").strip().upper()
     amount_cents = int((((refund or {}).get("amount_money") or {}).get("amount")) or 0)
@@ -5283,9 +5573,16 @@ def sync_square_payments(limit=0, full_resync=False, include_diagnostics=False, 
 
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    ensure_membership_columns(cursor)
+
+    if dry_run:
+        cursor.execute("PRAGMA query_only = ON")
+    else:
+        ensure_membership_columns(cursor)
 
     for payment in payments:
+      if not dry_run and conn.in_transaction:
+          conn.commit()
+
       try:
         payment_id = (payment.get("id") or "").strip()
         if not payment_id:
@@ -5319,6 +5616,39 @@ def sync_square_payments(limit=0, full_resync=False, include_diagnostics=False, 
             if part
         )
         email = (payment.get("buyer_email_address") or "").strip()
+
+        mixed_result = process_mixed_square_payment(
+            cursor, payment, amount_cents, email,
+            dry_run=dry_run
+        )
+
+        if mixed_result is not None:
+            mixed_status = mixed_result["status"]
+
+            if not dry_run:
+                conn.commit()
+
+            if mixed_status == "processed":
+                counts["processed"] += 1
+                counts["merch"] += 1
+                counts["tickets"] += 1
+            elif mixed_status == "duplicate":
+                counts["duplicates"] += 1
+            elif mixed_status == "review":
+                counts["unmatched"] += 1
+
+            if include_diagnostics and len(counts["details"]) < 120:
+                counts["details"].append({
+                    "payment_id": payment_id,
+                    "amount_cents": amount_cents,
+                    "category": "mixed",
+                    "status": mixed_status,
+                    "merch_cents": mixed_result.get("merch_cents", 0),
+                    "ticket_cents": mixed_result.get("ticket_cents", 0),
+                    "email": email,
+                })
+
+            continue
 
         if square_payment_is_merch(payment):
             kind, ticket_name = "merch", None
@@ -5435,6 +5765,9 @@ def sync_square_payments(limit=0, full_resync=False, include_diagnostics=False, 
         counts["status"] = "error"
 
       if not dry_run and counts["total_seen"] and (counts["processed"] + counts["duplicates"] + counts["unmatched"] + counts["skipped"]) % 25 == 0:
+        conn.commit()
+
+    if not dry_run and conn.in_transaction:
         conn.commit()
 
     refunds, refund_error = square_list_refunds(begin_time, location_ids)
@@ -6875,7 +7208,7 @@ def admin_unmapped_square():
             """, (unmapped_id,))
             row = cur.fetchone()
 
-            if row:
+            if row and not (row["reason"] or "").startswith("Mixed payment:"):
                 payment_id = row["payment_id"]
                 line_uid = row["line_uid"] or "manual"
                 amount_cents = int(row["amount_cents"] or 0)
@@ -6995,6 +7328,21 @@ def admin_unmapped_square():
             ticket_select = "<select name='ticket_type' required><option value='' disabled selected>Select ticket type</option>" + "".join(
                 f"<option value='{escape(ticket, quote=True)}'>{escape(ticket)}</option>" for ticket in ticket_options
             ) + "</select>"
+
+            if (row["reason"] or "").startswith("Mixed payment:"):
+                table_rows += f"""
+                  <tr>
+                    <td>
+                      <strong>{escape(row['payment_id'] or '')}</strong>
+                      <p>{escape(row['reason'] or '')}</p>
+                    </td>
+                    <td>Mixed Square payment</td>
+                    <td>{amount}</td>
+                    <td>{escape(row['email'] or '')}</td>
+                    <td>Manual reconciliation required</td>
+                  </tr>
+                """
+                continue
 
             table_rows += f"""
               <tr>
@@ -9603,6 +9951,261 @@ def join_membership():
 
 
 
+
+def claim_mixed_ticket_email(cursor, payment_id, ticket_id):
+    import uuid
+
+    token = uuid.uuid4().hex
+
+    cursor.execute("""
+        INSERT OR IGNORE INTO mixed_ticket_email_claims
+            (ticket_id, payment_id, status)
+        VALUES (?, ?, 'pending')
+    """, (ticket_id, payment_id))
+
+    cursor.execute("""
+        UPDATE mixed_ticket_email_claims
+        SET status = 'sending',
+            claim_token = ?,
+            attempt_count = attempt_count + 1,
+            claimed_at = CURRENT_TIMESTAMP,
+            updated_at = CURRENT_TIMESTAMP,
+            last_error = NULL
+        WHERE ticket_id = ?
+          AND payment_id = ?
+          AND status IN ('pending', 'failed')
+          AND EXISTS (
+              SELECT 1 FROM event_tickets
+              WHERE ticket_id = ?
+                AND COALESCE(ticket_email_sent_at, '') = ''
+          )
+    """, (token, ticket_id, payment_id, ticket_id))
+
+    return token if cursor.rowcount == 1 else None
+
+
+
+def finish_mixed_ticket_email(cursor, ticket_id, token,
+                              status, error=None):
+    if status not in ("sent", "failed", "needs_review"):
+        raise ValueError("Invalid email delivery status")
+
+    cursor.execute("""
+        UPDATE mixed_ticket_email_claims
+        SET status = ?,
+            claim_token = NULL,
+            last_error = ?,
+            sent_at = CASE
+                WHEN ? = 'sent' THEN CURRENT_TIMESTAMP
+                ELSE sent_at
+            END,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE ticket_id = ?
+          AND claim_token = ?
+          AND status = 'sending'
+    """, (status, error, status, ticket_id, token))
+
+    if cursor.rowcount != 1:
+        return False
+
+    if status == "sent":
+        cursor.execute("""
+            UPDATE event_tickets
+            SET ticket_email_sent_at = COALESCE(
+                NULLIF(ticket_email_sent_at, ''),
+                CURRENT_TIMESTAMP
+            )
+            WHERE ticket_id = ?
+        """, (ticket_id,))
+
+        if cursor.rowcount != 1:
+            raise RuntimeError("Ticket missing during email finalization")
+
+    return True
+
+
+def send_mixed_payment_tickets(cursor, payment_id):
+    payment_id = (payment_id or "").strip()
+
+    if not payment_id:
+        return False
+
+    cursor.execute("""
+        SELECT 1 FROM square_payment_log
+        WHERE payment_id = ? AND category = 'mixed'
+    """, (payment_id,))
+
+    if not cursor.fetchone():
+        return False
+
+    cursor.execute("""
+        SELECT ticket_id, email, event_name
+        FROM event_tickets
+        WHERE (
+            payment_id = ?
+            OR substr(payment_id, 1, length(?) + 1) = ? || ':'
+        )
+        AND COALESCE(ticket_email_sent_at, '') = ''
+        AND LOWER(COALESCE(status, '')) = 'not_checked_in'
+        AND COALESCE(checked_in, 0) = 0
+        AND COALESCE(refunded_amount_cents, 0) = 0
+        AND LOWER(COALESCE(refund_status, 'Not Refunded')) = 'not refunded'
+    """, (payment_id, payment_id, payment_id))
+
+    rows = cursor.fetchall()
+    today = datetime.now(ZoneInfo("America/New_York")).date()
+    all_sent = True
+
+    for ticket_id, email, event_name in rows:
+        recipient = (email or "").strip().lower()
+        event_name = (event_name or "").strip()
+
+        if (
+            not recipient
+            or "@" not in recipient
+            or recipient.endswith("@example.com")
+            or not event_name
+            or event_name.lower() in RECURRING_DASHBOARD_EVENTS
+        ):
+            all_sent = False
+            continue
+
+        cursor.execute("""
+            SELECT event_date FROM events
+            WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))
+        """, (event_name,))
+
+        event_rows = cursor.fetchall()
+
+        if len(event_rows) != 1:
+            all_sent = False
+            continue
+
+        event_day = parse_event_date_value(event_rows[0][0])
+
+        if not event_day or event_day < today:
+            all_sent = False
+            continue
+
+        # Reserve delivery in a short database transaction.
+        conn = cursor.connection
+        conn.execute("BEGIN IMMEDIATE")
+
+        try:
+            cursor.execute("""
+                SELECT 1 FROM square_unmapped_payments
+                WHERE payment_id = ?
+                  AND substr(line_uid, 1, 7) = 'refund:'
+                  AND LOWER(COALESCE(status, '')) = 'unmapped'
+                  AND UPPER(COALESCE(variation_name, ''))
+                      NOT IN ('FAILED', 'REJECTED')
+            """, (payment_id,))
+
+            if cursor.fetchone():
+                conn.rollback()
+                all_sent = False
+                continue
+
+            token = claim_mixed_ticket_email(
+                cursor, payment_id, ticket_id
+            )
+
+            if not token:
+                conn.rollback()
+                all_sent = False
+                continue
+
+            cursor.execute("""
+                SELECT name, email, ticket_type, ticket_id,
+                       checkin_url, qr_url
+                FROM event_tickets
+                WHERE ticket_id = ?
+                  AND LOWER(COALESCE(status, '')) = 'not_checked_in'
+                  AND COALESCE(checked_in, 0) = 0
+                  AND COALESCE(refunded_amount_cents, 0) = 0
+                  AND LOWER(COALESCE(refund_status, 'Not Refunded'))
+                      = 'not refunded'
+            """, (ticket_id,))
+
+            ticket = cursor.fetchone()
+
+            if not ticket:
+                conn.rollback()
+                all_sent = False
+                continue
+
+            conn.commit()
+
+        except Exception:
+            conn.rollback()
+            raise
+
+        # Contact Gmail only after releasing the write lock.
+        name, address, ticket_type, tid, checkin_url, qr_url = ticket
+
+        body = (
+            f"Hi {name},\n\n"
+            f"Your Jukebox ticket is confirmed.\n\n"
+            f"Ticket ID: {tid}\n"
+            f"Ticket Type: {ticket_type}\n"
+            f"Check-In Link: {checkin_url}\n"
+            f"QR Code: {qr_url}\n\n"
+            "Please keep this email for entry."
+        )
+
+        try:
+            delivered = send_email(
+                "Your Jukebox Ticket", body, address
+            )
+        except Exception:
+            delivered = False
+
+        # Record the outcome in a separate transaction.
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+
+            finalized = finish_mixed_ticket_email(
+                cursor,
+                ticket_id,
+                token,
+                "sent" if delivered else "needs_review",
+                None if delivered else "SMTP delivery not confirmed"
+            )
+
+            if not finalized:
+                raise RuntimeError("Email claim could not be finalized")
+
+            conn.commit()
+
+        except Exception:
+            conn.rollback()
+            raise
+
+        if not delivered:
+            all_sent = False
+
+    return all_sent
+
+
+def square_payment_requires_mixed_refund_review(cursor, payment_id):
+    cursor.execute("""
+        SELECT 1 FROM square_payment_log
+        WHERE payment_id = ? AND category = 'mixed'
+    """, (payment_id,))
+
+    if cursor.fetchone():
+        return True
+
+    cursor.execute("""
+        SELECT 1 FROM square_unmapped_payments
+        WHERE payment_id = ?
+          AND reason LIKE 'Mixed payment:%'
+          AND LOWER(COALESCE(status, '')) = 'unmapped'
+    """, (payment_id,))
+
+    return cursor.fetchone() is not None
+
+
 def sync_square_refund_webhook(cursor, refund, event_type="refund.updated"):
     """
     Sync one Square refund webhook into Jukebox ticket/refund records.
@@ -9637,6 +10240,55 @@ def sync_square_refund_webhook(cursor, refund, event_type="refund.updated"):
             "ok": False,
             "status": "IGNORED",
             "message": "Refund webhook was missing required refund data.",
+        }
+
+    if square_payment_requires_mixed_refund_review(
+        cursor, square_payment_id
+    ):
+        refund_uid = "refund:" + square_refund_id
+
+        review_reason = (
+            f"Mixed payment: Refund {square_status} — "
+            "requires manual reconciliation"
+        )
+
+        cursor.execute("""
+            INSERT INTO square_unmapped_payments (
+                payment_id,
+                line_uid,
+                amount_cents,
+                reason,
+                item_name,
+                variation_name
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(payment_id, line_uid) DO UPDATE SET
+                amount_cents = excluded.amount_cents,
+                reason = excluded.reason,
+                variation_name = excluded.variation_name
+            WHERE LOWER(COALESCE(
+                square_unmapped_payments.status, ''
+            )) = 'unmapped'
+            AND (
+                square_unmapped_payments.variation_name
+                    NOT IN ('COMPLETED', 'FAILED', 'REJECTED')
+                OR square_unmapped_payments.variation_name IS NULL
+                OR square_unmapped_payments.variation_name
+                    = excluded.variation_name
+            )
+        """, (
+            square_payment_id,
+            refund_uid,
+            amount_cents,
+            review_reason,
+            "Square Mixed-Payment Refund",
+            square_status,
+        ))
+
+        return {
+            "ok": False,
+            "status": "NEEDS_REVIEW",
+            "message": "Mixed-payment refund requires manual reconciliation.",
         }
 
     cursor.execute(
@@ -10242,6 +10894,62 @@ def square_webhook():
                     len(created_ids),
                 )
                 return "ok", 200
+
+    # Mixed Square payments must not enter legacy ticket processing.
+    if (
+        payment_id
+        and status == "COMPLETED"
+        and event_type in ("payment.updated", "payment.created")
+    ):
+        try:
+            if is_duplicate_payment:
+                cursor.execute("""
+                    SELECT category FROM square_payment_log
+                    WHERE payment_id = ?
+                """, (payment_id,))
+                existing = cursor.fetchone()
+
+                mixed_result = (
+                    {"status": "duplicate"}
+                    if existing and existing[0] == "mixed"
+                    else None
+                )
+            else:
+                mixed_result = process_mixed_square_payment(
+                    cursor, payment, amount_cents, email
+                )
+
+            if mixed_result is not None:
+                conn.commit()
+
+                if mixed_result["status"] in ("processed", "duplicate"):
+                    try:
+                        email_sent = send_mixed_payment_tickets(
+                            cursor, payment_id
+                        )
+                        conn.commit()
+
+                        if not email_sent:
+                            square_log(
+                                f"Mixed payment {payment_id}: "
+                                "Ticket email pending or requires review"
+                            )
+                    except Exception:
+                        conn.rollback()
+                        traceback.print_exc()
+
+                conn.close()
+                square_log(
+                    f"Mixed webhook payment {payment_id}: "
+                    f"{mixed_result['status']}"
+                )
+                return "ok", 200
+
+        except Exception:
+            conn.rollback()
+            conn.close()
+            traceback.print_exc()
+            return "mixed payment processing failed", 500
 
     ticket_ids = []
     print("REACHED TICKET LOGIC")
@@ -13604,6 +14312,20 @@ def run_backfill():
             skipped += 1
             continue
 
+        mixed_result = process_mixed_square_payment(
+            cursor, payment, amount_cents, email
+        )
+
+        if mixed_result is not None:
+            conn.commit()
+
+            if mixed_result["status"] == "processed":
+                created += 1
+            elif mixed_result["status"] == "duplicate":
+                skipped += 1
+
+            continue
+
         ticket_ids = create_ticket_from_square_payment(cursor, payment, amount_cents, email) or []
         ticket_hit = apply_ticket_sale_from_square(cursor, payment)
         membership_hit = apply_membership_from_square(
@@ -13647,48 +14369,33 @@ def rebuild_ticket_data():
     One-click cleanup + resync for ticket/membership metrics.
     Clears derived ticket rows and ticket/membership payment logs, then re-syncs from Square.
     """
-    # Temporary Square backfill pull (past payments)
-    square_access_token = os.getenv("SQUARE_ACCESS_TOKEN", "").strip()
-    if square_access_token:
-        try:
-            url = "https://connect.squareup.com/v2/payments"
-            headers = {
-                "Authorization": f"Bearer {square_access_token}",
-                "Content-Type": "application/json",
-            }
-            response = requests.get(url, headers=headers, timeout=20)
-            data = response.json()
-            payments = data.get("payments", []) or []
-
-            backfill_conn = sqlite3.connect(DB_PATH)
-            backfill_cursor = backfill_conn.cursor()
-            for p in payments:
-                payment_id = (p.get("id") or "").strip()
-                amount = int((p.get("amount_money", {}) or {}).get("amount") or 0)
-                if not payment_id:
-                    continue
-
-                backfill_cursor.execute(
-                    "SELECT 1 FROM square_payment_log WHERE payment_id = ?",
-                    (payment_id,),
-                )
-                if backfill_cursor.fetchone():
-                    continue
-
-                backfill_cursor.execute(
-                    """
-                    INSERT INTO square_payment_log (payment_id, category, amount_cents, created_at)
-                    VALUES (?, 'ticket', ?, CURRENT_TIMESTAMP)
-                    """,
-                    (payment_id, amount),
-                )
-            backfill_conn.commit()
-            backfill_conn.close()
-        except Exception as e:
-            print("[rebuild/backfill] error:", e)
+    # Payment classification is handled by Square sync.
 
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
+    cursor.execute("BEGIN IMMEDIATE")
+
+    cursor.execute("""
+        SELECT COUNT(*)
+        FROM square_payment_log
+        WHERE LOWER(category) = 'mixed'
+    """)
+
+    mixed_count = int(cursor.fetchone()[0] or 0)
+
+    if mixed_count:
+        conn.rollback()
+        conn.close()
+
+        return {
+            "status": "blocked",
+            "message": (
+                "Ticket rebuild blocked to protect mixed-payment "
+                "ticket and merchandise allocations."
+            ),
+            "mixed_payments": mixed_count,
+        }, 409
+
     cursor.execute("DELETE FROM event_tickets")
     cursor.execute("DELETE FROM square_payment_log WHERE category IN ('ticket','membership')")
     cursor.execute("UPDATE ticket_types SET sold = 0")
