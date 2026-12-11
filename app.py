@@ -1644,8 +1644,6 @@ def map_ticket_from_amount(amount_cents):
 
 
 def is_membership_payment_from_payment(payment, amount_cents, note_blob):
-    if int(amount_cents or 0) == 1000:
-        return True
     square_name = extract_square_name(payment)
     mapped = SQUARE_TO_DB_MAP.get(square_name)
     if mapped == "Jukebox Circle Membership":
@@ -3194,6 +3192,28 @@ def parse_square_payment(webhook_payload):
 
 
 def create_ticket_from_square_payment(cursor, payment, amount_cents, email, selected_items=None):
+    if square_payment_recorded_as_door_revenue(cursor, payment.get("id")):
+        return []
+
+    if find_website_ticket_order(cursor, payment):
+        print("[ticket-create] Website payment reserved for website fulfillment")
+
+    classification_note = " ".join(
+        str(payment.get(key) or "").strip().lower()
+        for key in ("note", "reference_id", "receipt_number")
+    )
+
+    payment_kind, _ = classify_square_payment(
+        cursor, payment, amount_cents, classification_note
+    )
+
+    if payment_kind in ("membership", "membership_review") or (
+        payment_kind == "ignored_test" and selected_items is None
+    ):
+        return []
+
+        return []
+
     print("[ticket-create] called")
     payment_id = (payment.get("id") or "").strip()
     event_name = normalize_event_name(event_name_from_payment(payment))
@@ -3405,6 +3425,35 @@ def create_ticket_from_square_payment(cursor, payment, amount_cents, email, sele
     return created
 
 
+
+def square_payment_recorded_as_door_revenue(cursor, payment_id):
+    payment_id = str(payment_id or "").strip().split(":", 1)[0]
+
+    if not payment_id:
+        return False
+
+    cursor.execute("""
+        SELECT notes
+        FROM event_cash_revenue
+        WHERE LOWER(category) LIKE 'door%'
+          AND notes IS NOT NULL
+          AND INSTR(notes, ?) > 0
+    """, (payment_id,))
+
+    markers = (
+        "Reclassified Square door payment " + payment_id,
+    )
+
+    for row in cursor.fetchall():
+        notes = str(row[0] or "")
+
+        for marker in markers:
+            if notes == marker or notes.startswith(marker + ";"):
+                return True
+
+    return False
+
+
 def recover_missing_tickets(cursor):
     created_total = 0
     cursor.execute(
@@ -3430,6 +3479,9 @@ def recover_missing_tickets(cursor):
         if existing_count > 0:
             continue
 
+        if square_payment_recorded_as_door_revenue(cursor, payment_id):
+            continue
+
         payment = square_retrieve_payment(payment_id)
         if not payment:
             continue
@@ -3438,6 +3490,9 @@ def recover_missing_tickets(cursor):
             continue
         amount_cents = int(payment.get("amount_money", {}).get("amount") or 0)
         email = (payment.get("buyer_email_address") or "").strip()
+        if find_website_ticket_order(cursor, payment):
+            continue
+
         mixed_result = process_mixed_square_payment(
             cursor, payment, amount_cents, email
         )
@@ -3456,7 +3511,7 @@ def recover_missing_tickets(cursor):
 
 
 def load_customer_tickets(cursor, include_checked_in=False, target_email=None):
-    where = []
+    where = ["LOWER(TRIM(COALESCE(status, ''))) NOT IN ('voided', 'cancelled', 'canceled') AND LOWER(TRIM(COALESCE(refund_status, ''))) NOT IN ('refund pending', 'pending', 'refunded', 'partially refunded')"]
     params = []
     if not include_checked_in:
         where.append("COALESCE(checked_in, 0) = 0 AND COALESCE(status, 'not_checked_in') != 'checked_in'")
@@ -3531,6 +3586,39 @@ def log_unmapped_square_payment(cursor, payment, amount_cents, email="", reason=
     )
 
 
+def find_website_ticket_order(cursor, payment):
+    payment_id = str(payment.get("id") or "").strip()
+    order_id = str(payment.get("order_id") or "").strip()
+
+    if not payment_id and not order_id:
+        return None
+
+    cursor.execute("""
+        SELECT *
+        FROM ticket_orders
+        WHERE (
+            (? <> '' AND square_payment_id = ?)
+            OR
+            (? <> '' AND square_order_id = ?)
+        )
+        ORDER BY id
+        LIMIT 2
+    """, (payment_id, payment_id, order_id, order_id))
+
+    rows = cursor.fetchall()
+
+    if len(rows) > 1:
+        raise ValueError("Conflicting website ticket orders")
+
+    if not rows:
+        return None
+
+    return dict(zip(
+        [column[0] for column in cursor.description],
+        rows[0]
+    ))
+
+
 def already_logged_payment(cursor, payment_id):
     if not payment_id:
         return False
@@ -3539,8 +3627,26 @@ def already_logged_payment(cursor, payment_id):
 
 
 def square_tip_cents(payment):
+    payment = payment or {}
     try:
-        return int(((payment or {}).get("tip_money") or {}).get("amount") or 0)
+        tip = max(0, int(
+            (payment.get("tip_money") or {}).get("amount") or 0
+        ))
+        principal = max(0, int(
+            (payment.get("amount_money") or {}).get("amount") or 0
+        ))
+        total = int(
+            (payment.get("total_money") or {}).get("amount")
+            or (principal + tip)
+        )
+        refunded = max(0, int(
+            (payment.get("refunded_money") or {}).get("amount") or 0
+        ))
+
+        if total > 0 and refunded >= total:
+            return 0
+
+        return tip
     except (TypeError, ValueError):
         return 0
 
@@ -3557,6 +3663,45 @@ def log_square_payment(cursor, payment_id, category, amount_cents, tip_cents=0):
         """,
         (payment_id, category, amount_cents, tip_cents),
     )
+
+
+def verify_website_payment_total(ticket_order, payment):
+    order_id = str(ticket_order.get("square_order_id") or "").strip()
+    payment_id = str(payment.get("id") or "").strip()
+
+    if not order_id or not payment_id:
+        raise ValueError("Missing Square order or payment ID")
+
+    if payment.get("order_id") != order_id:
+        raise ValueError("Payment does not belong to website order")
+
+    recorded_id = str(ticket_order.get("square_payment_id") or "").strip()
+
+    if recorded_id and recorded_id != payment_id:
+        raise ValueError("Website order already has another payment")
+
+    # Retrieve current order information, not a stale cached order.
+    _square_order_cache.pop(order_id, None)
+    order = square_retrieve_order(order_id)
+
+    total = order.get("total_money") or {}
+    amount = payment.get("amount_money") or {}
+    tenders = order.get("tenders") or []
+
+    if (
+        order.get("state") != "COMPLETED"
+        or payment.get("status") != "COMPLETED"
+        or total.get("currency") != "USD"
+        or amount.get("currency") != "USD"
+        or type(total.get("amount")) is not int
+        or total["amount"] <= 0
+        or total["amount"] != amount.get("amount")
+        or len(tenders) != 1
+        or tenders[0].get("payment_id") != payment_id
+    ):
+        raise ValueError("Website payment requires reconciliation")
+
+    return True
 
 
 def create_tickets_from_ticket_order(cursor, ticket_order, payment):
@@ -3592,6 +3737,61 @@ def create_tickets_from_ticket_order(cursor, ticket_order, payment):
     if not isinstance(selected_tickets, list) or not selected_tickets:
         return []
 
+
+    payment_amount = (payment.get("amount_money") or {}).get("amount")
+    currency = (payment.get("amount_money") or {}).get("currency")
+
+    if (
+        type(payment_amount) is not int
+        or payment_amount < 0
+        or currency != "USD"
+        or str(payment.get("status") or "").upper() != "COMPLETED"
+    ):
+        raise ValueError("Invalid completed website payment amount")
+
+    verify_website_payment_total(ticket_order, payment)
+
+    quoted_prices = []
+
+    for selected in selected_tickets:
+        quantity = int(selected.get("quantity") or 0)
+        price = int(selected.get("unit_price_cents") or 0)
+
+        if quantity < 1 or price < 0:
+            raise ValueError("Invalid website ticket selection")
+
+        quoted_prices.extend([price] * quantity)
+
+    quoted_total = sum(quoted_prices)
+
+    if not quoted_prices:
+        raise ValueError("Website order has no valid tickets")
+
+    if payment_amount > quoted_total:
+        raise ValueError("Website payment exceeds quoted ticket subtotal")
+
+    if quoted_total:
+        allocated_prices = [
+            payment_amount * price // quoted_total
+            for price in quoted_prices
+        ]
+
+        remaining = payment_amount - sum(allocated_prices)
+
+        ranked = sorted(
+            range(len(quoted_prices)),
+            key=lambda i: (
+                payment_amount * quoted_prices[i] % quoted_total
+            ),
+            reverse=True
+        )
+
+        for i in ranked[:remaining]:
+            allocated_prices[i] += 1
+    else:
+        allocated_prices = [0] * len(quoted_prices)
+
+    assert sum(allocated_prices) == payment_amount
 
     free_shot_count = 0
 
@@ -3693,7 +3893,7 @@ def create_tickets_from_ticket_order(cursor, ticket_order, payment):
                     customer_name,
                     customer_email,
                     ticket_type,
-                    unit_price_cents,
+                    allocated_prices[ticket_index - 1],
                     ticket_id,
                     payment_reference,
                     checkin_url,
@@ -3709,6 +3909,24 @@ def create_tickets_from_ticket_order(cursor, ticket_order, payment):
             if free_shot_eligible:
                 free_shot_count += 1
 
+    cursor.execute("""
+        SELECT COUNT(*), COALESCE(SUM(amount_cents), 0)
+        FROM event_tickets
+        WHERE payment_id = ?
+           OR payment_id LIKE ?
+    """, (payment_id, f"{payment_id}:%"))
+
+    recorded_count, recorded_amount = cursor.fetchone()
+
+    if (
+        recorded_count == len(quoted_prices)
+        and recorded_amount == payment_amount
+    ):
+        log_square_payment(
+            cursor, payment_id, "ticket",
+            payment_amount, square_tip_cents(payment)
+        )
+
     return created_ticket_ids
 
 
@@ -3718,8 +3936,6 @@ def apply_ticket_sale_from_square(cursor, payment):
 
 
 def is_membership_payment(amount_cents, note_blob):
-    if MEMBERSHIP_AMOUNT_CENTS > 0 and int(amount_cents or 0) == MEMBERSHIP_AMOUNT_CENTS:
-        return True
     membership_terms = ("membership", "member", "circle")
     return any(term in (note_blob or "") for term in membership_terms)
 
@@ -3729,13 +3945,23 @@ class SquareMembershipConflict(Exception):
 
 
 def apply_membership_from_square(cursor, payment, amount_cents, note_blob, email):
+    if square_payment_recorded_as_door_revenue(cursor, payment.get("id")):
+        return False
+
+    if find_website_ticket_order(cursor, payment):
+        return False
+
     # Membership revenue represents money actually collected.
     # Failed, pending, or canceled Square attempts must never create
     # membership payment history or reactivate a membership.
     if str(payment.get("status") or "").strip().upper() != "COMPLETED":
         return False
 
-    if not is_membership_payment_from_payment(payment, amount_cents, note_blob):
+    category, _ = classify_square_payment(
+        cursor, payment, amount_cents, note_blob
+    )
+
+    if category != "membership":
         return False
 
     payment_id = (payment.get("id") or "").strip()
@@ -3953,20 +4179,38 @@ def classify_square_payment(cursor, payment, amount_cents, note_blob):
     if int(amount_cents or 0) == 100:
         return "ignored_test", None
 
-    if is_membership_payment_from_payment(payment, amount_cents, note_blob):
-        return "membership", None
+    # Prefer Square order line item names over amount-only guessing.
+    order = square_retrieve_order((payment.get("order_id") or "").strip())
+    line_items = order.get("line_items", []) if isinstance(order, dict) else []
+    membership_names = {
+        "the jukebox circle membership",
+        "jukebox circle membership",
+    }
+
+    item_names = [
+        str(item.get("name") or "").strip().lower()
+        for item in line_items
+    ]
+
+    if any(name in membership_names for name in item_names):
+        if all(name in membership_names for name in item_names):
+            return "membership", None
+        return "membership_review", None
 
     mapped_payment = square_mapping_for_payment(cursor, payment)
     if mapped_payment:
         return "ticket", mapped_payment.get("ticket_type")
 
-    # Prefer Square order line item names over amount-only guessing.
-    order = square_retrieve_order((payment.get("order_id") or "").strip())
-    line_items = order.get("line_items", []) if isinstance(order, dict) else []
     for item in line_items:
         ticket_name = line_item_ticket_name(item)
         if ticket_name:
             return "ticket", ticket_name
+
+    if any(item_names):
+        return "unmatched", None
+
+    if is_membership_payment_from_payment(payment, amount_cents, note_blob):
+        return "membership", None
 
     # Manual Square door sales sometimes have no item name.
     ticket_name = unnamed_square_door_ticket_name(payment, amount_cents)
@@ -5190,6 +5434,25 @@ def process_mixed_square_payment(cursor, payment, amount_cents, email, dry_run=F
             "payment classification deferred"
         )
 
+    membership_names = {
+        "the jukebox circle membership",
+        "jukebox circle membership",
+    }
+
+    membership_items = [
+        str(item.get("name") or "").strip().lower()
+        in membership_names
+        for item in items
+    ]
+
+    if any(membership_items) and not all(membership_items):
+        if not dry_run:
+            log_unmapped_square_payment(
+                cursor, payment, amount_cents, email,
+                "Mixed membership payment requires manual review"
+            )
+        return {"status": "review"}
+
     catalog_names = [
         item["name"].strip().lower()
         for item in get_merch_catalog()
@@ -5572,6 +5835,7 @@ def sync_square_payments(limit=0, full_resync=False, include_diagnostics=False, 
         return counts
 
     conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
 
     if dry_run:
@@ -5616,6 +5880,55 @@ def sync_square_payments(limit=0, full_resync=False, include_diagnostics=False, 
             if part
         )
         email = (payment.get("buyer_email_address") or "").strip()
+
+        website_order = find_website_ticket_order(cursor, payment)
+
+        if website_order:
+            existing_payment = str(
+                website_order.get("square_payment_id") or ""
+            ).strip()
+
+            if existing_payment and existing_payment != payment_id:
+                raise ValueError(
+                    "Website order has a different recorded payment"
+                )
+
+            if not dry_run:
+                cursor.execute("""
+                    SELECT COUNT(*)
+                    FROM event_tickets
+                    WHERE payment_id = ?
+                       OR payment_id LIKE ?
+                """, (payment_id, f"{payment_id}:%"))
+
+                existing_count = int(cursor.fetchone()[0] or 0)
+                expected_count = int(
+                    website_order.get("total_ticket_quantity") or 0
+                )
+
+                if (
+                    expected_count < 1
+                    or existing_count != expected_count
+                    or str(
+                        website_order.get("payment_status") or ""
+                    ).lower() != "paid"
+                ):
+                    log_unmapped_square_payment(
+                        cursor, payment, amount_cents, email,
+                        "Website order requires fulfillment review",
+                        None
+                    )
+                    counts["unmatched"] += 1
+                    continue
+
+                log_square_payment(
+                    cursor, payment_id, "ticket",
+                    amount_cents, square_tip_cents(payment)
+                )
+                conn.commit()
+
+            counts["duplicates"] += 1
+            continue
 
         mixed_result = process_mixed_square_payment(
             cursor, payment, amount_cents, email,
@@ -5733,7 +6046,11 @@ def sync_square_payments(limit=0, full_resync=False, include_diagnostics=False, 
                     payment,
                     amount_cents,
                     email,
-                    "Could not match this Square payment to an event, membership, or shirt",
+                    (
+                        "Mixed membership payment requires manual review"
+                        if kind == "membership_review"
+                        else "Could not match this Square payment to an event, membership, or shirt"
+                    ),
                     None,
                 )
             if include_diagnostics and len(counts["details"]) < 120:
@@ -5777,11 +6094,19 @@ def sync_square_payments(limit=0, full_resync=False, include_diagnostics=False, 
         if dry_run:
             counts["refunds"] += 1
             continue
+        if conn.in_transaction:
+            conn.commit()
+
         try:
             result = sync_square_refund_webhook(cursor, refund, event_type="refund.updated")
             if apply_square_refund_to_merch(cursor, refund) or (result or {}).get("status") == "COMPLETED":
                 counts["refunds"] += 1
         except Exception as exc:
+            conn.rollback()
+            counts["status"] = "error"
+            counts["error"] = (
+                f"{counts['error']} Refund {refund.get('id')} failed: {exc}"
+            ).strip()
             square_log(f"refund {refund.get('id')} failed: {exc}")
 
     if not dry_run:
@@ -6421,6 +6746,7 @@ def get_live_dashboard_data(include_past=False):
     online_tickets_sold = int(one("""
         SELECT COUNT(*)
         FROM event_tickets
+        WHERE LOWER(TRIM(COALESCE(status,''))) NOT IN ('voided','cancelled','canceled') AND LOWER(TRIM(COALESCE(refund_status,''))) NOT IN ('refunded','refund pending','pending','partially refunded')
     """))
 
     cash_tickets_sold = int(one("""
@@ -6436,6 +6762,7 @@ def get_live_dashboard_data(include_past=False):
         SELECT COUNT(*)
         FROM event_tickets
         WHERE LOWER(ticket_type) LIKE '%vip%'
+          AND LOWER(TRIM(COALESCE(status,''))) NOT IN ('voided','cancelled','canceled') AND LOWER(TRIM(COALESCE(refund_status,''))) NOT IN ('refunded','refund pending','pending','partially refunded')
     """))
 
     single_tickets = max(total_tickets_sold - vip_tickets, 0)
@@ -6448,6 +6775,7 @@ def get_live_dashboard_data(include_past=False):
         LEFT JOIN event_ticket_rules etr
           ON LOWER(TRIM(et.event_name)) = LOWER(TRIM(etr.event_name))
          AND LOWER(TRIM(et.ticket_type)) = LOWER(TRIM(etr.ticket_type))
+        WHERE LOWER(TRIM(COALESCE(et.status,''))) NOT IN ('voided','cancelled','canceled') AND LOWER(TRIM(COALESCE(et.refund_status,''))) NOT IN ('refunded','refund pending','pending','partially refunded')
     """, default=0)) + cash_tickets_sold
 
     checked_in = int(one("""
@@ -6463,6 +6791,7 @@ def get_live_dashboard_data(include_past=False):
         LEFT JOIN event_ticket_rules etr
           ON LOWER(TRIM(et.event_name)) = LOWER(TRIM(etr.event_name))
          AND LOWER(TRIM(et.ticket_type)) = LOWER(TRIM(etr.ticket_type))
+        WHERE LOWER(TRIM(COALESCE(et.status,''))) NOT IN ('voided','cancelled','canceled') AND LOWER(TRIM(COALESCE(et.refund_status,''))) NOT IN ('refunded','refund pending','pending','partially refunded')
     """, default=0))
 
     online_ticket_revenue = float(one("""
@@ -6592,11 +6921,12 @@ def get_live_dashboard_data(include_past=False):
                     ELSE COALESCE(et.ticket_type, 'Ticket')
                 END AS display_ticket_type
             FROM event_tickets et
+
         )
         SELECT
             COALESCE(ct.event_name, 'Unknown') AS event_name,
             ct.display_ticket_type AS ticket_type,
-            COUNT(*) AS quantity,
+            SUM(CASE WHEN LOWER(TRIM(COALESCE(ct.status,''))) NOT IN ('voided','cancelled','canceled') AND LOWER(TRIM(COALESCE(ct.refund_status,''))) NOT IN ('refunded','refund pending','pending','partially refunded') THEN 1 ELSE 0 END) AS quantity,
             SUM(
                 MAX(
                     COALESCE(ct.amount_cents, 0)
@@ -6604,7 +6934,7 @@ def get_live_dashboard_data(include_past=False):
                     0
                 )
             ) / 100.0 AS revenue,
-            SUM(COALESCE(etr.guests_per_ticket, 1)) AS estimated_attendance
+            SUM(CASE WHEN LOWER(TRIM(COALESCE(ct.status,''))) NOT IN ('voided','cancelled','canceled') AND LOWER(TRIM(COALESCE(ct.refund_status,''))) NOT IN ('refunded','refund pending','pending','partially refunded') THEN COALESCE(etr.guests_per_ticket, 1) ELSE 0 END) AS estimated_attendance
         FROM classified_tickets ct
         LEFT JOIN event_ticket_rules etr
           ON LOWER(TRIM(ct.event_name)) = LOWER(TRIM(etr.event_name))
@@ -6651,7 +6981,6 @@ def get_live_dashboard_data(include_past=False):
         SELECT COALESCE(event_name, 'Unknown') AS event_name,
                CASE
                  WHEN LOWER(COALESCE(payment_id, '')) LIKE 'eventbrite:%'
-                      AND COALESCE(event_name, '') = 'Battle of the DJs'
                    THEN 'Eventbrite'
                  WHEN LOWER(COALESCE(ticket_type, '')) = 'general admission'
                       AND COALESCE(amount_cents, 0) = 2000
@@ -6659,7 +6988,7 @@ def get_live_dashboard_data(include_past=False):
                    THEN 'Door - Square'
                  ELSE COALESCE(ticket_type, 'Ticket') || ' - Square'
                END AS source_name,
-               COUNT(*) AS quantity,
+               SUM(CASE WHEN LOWER(TRIM(COALESCE(status,''))) NOT IN ('voided','cancelled','canceled') AND LOWER(TRIM(COALESCE(refund_status,''))) NOT IN ('refunded','refund pending','pending','partially refunded') THEN 1 ELSE 0 END) AS quantity,
                SUM(
                    MAX(
                        COALESCE(amount_cents, 0)
@@ -6670,6 +6999,7 @@ def get_live_dashboard_data(include_past=False):
         FROM event_tickets
         WHERE UPPER(COALESCE(payment_id, ''))
               NOT LIKE 'MANUAL_%'
+
         GROUP BY COALESCE(event_name, 'Unknown'), source_name
         ORDER BY event_name, source_name
     """)
@@ -10445,7 +10775,7 @@ def sync_square_refund_webhook(cursor, refund, event_type="refund.updated"):
             UPDATE event_tickets
             SET
                 refund_status = 'Refunded',
-                refunded_amount_cents = amount_cents,
+                refunded_amount_cents = MAX(COALESCE(amount_cents, 0), 0),
                 refund_reason = ?,
                 square_refund_id = ?,
                 refund_requested_at = COALESCE(
@@ -10974,10 +11304,26 @@ def square_webhook():
         print("Ticket condition not met.")
 
     ticket_hit = apply_ticket_sale_from_square(cursor, payment)
-    membership_hit = apply_membership_from_square(cursor, payment, amount_cents, note_blob, email)
+    membership_hit = False
+
+    if (
+        payment_id
+        and not is_duplicate_payment
+        and not ticket_ids
+        and not ticket_hit
+        and status == "COMPLETED"
+        and event_type in ("payment.updated", "payment.created")
+    ):
+        membership_hit = apply_membership_from_square(
+            cursor, payment, amount_cents, note_blob, email
+        )
 
     if payment_id and not is_duplicate_payment and (ticket_hit or membership_hit or ticket_ids):
-        log_square_payment(cursor, payment_id, "ticket", amount_cents, square_tip_cents(payment))
+        log_square_payment(
+            cursor, payment_id,
+            "membership" if membership_hit else "ticket",
+            amount_cents, square_tip_cents(payment)
+        )
         conn.commit()
         conn.close()
         return "ok", 200
@@ -11879,6 +12225,16 @@ def ticket_order_complete():
                     ).upper()
 
                     if square_payment_status == "COMPLETED":
+                        try:
+                            created_ticket_ids = create_tickets_from_ticket_order(
+                                cursor, ticket_order, payment
+                            )
+                        except Exception:
+                            conn.rollback()
+                            conn.close()
+                            traceback.print_exc()
+                            return "Payment received. Ticket confirmation requires review. Please contact support.", 503
+
                         payment_confirmed = True
 
                         cursor.execute(
@@ -11900,14 +12256,6 @@ def ticket_order_complete():
                         ticket_order["square_payment_id"] = payment_id
                         ticket_order["payment_status"] = "Paid"
                         ticket_order["order_status"] = "Confirmed"
-
-                        created_ticket_ids = (
-                            create_tickets_from_ticket_order(
-                                cursor,
-                                ticket_order,
-                                payment,
-                            )
-                        )
 
                         # Part 4: convert held inventory to paid inventory
                         # in the same transaction as ticket creation.
@@ -13964,7 +14312,7 @@ def admin_toggle_checkin(ticket_row_id):
             """
             UPDATE event_tickets
             SET checked_in = 1, status = 'checked_in', checked_in_at = CURRENT_TIMESTAMP
-            WHERE id = ?
+            WHERE id = ? AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('voided', 'cancelled', 'canceled') AND LOWER(TRIM(COALESCE(refund_status, ''))) NOT IN ('refund pending', 'pending', 'refunded', 'partially refunded')
             """,
             (ticket_row_id,),
         )
@@ -13973,7 +14321,7 @@ def admin_toggle_checkin(ticket_row_id):
             """
             UPDATE event_tickets
             SET checked_in = 0, status = 'not_checked_in', checked_in_at = NULL
-            WHERE id = ?
+            WHERE id = ? AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('voided', 'cancelled', 'canceled') AND LOWER(TRIM(COALESCE(refund_status, ''))) NOT IN ('refund pending', 'pending', 'refunded', 'partially refunded')
             """,
             (ticket_row_id,),
         )
@@ -14192,6 +14540,10 @@ def checkin(ticket_id):
             status="refunded",
         )
 
+    if current_status.strip() in {"voided", "cancelled", "canceled"}:
+        conn.close()
+        return render_template("checkin_result.html", status="invalid")
+
     if current_status == "checked_in" or checked_in_flag == 1:
         conn.close()
         return render_template("checkin_result.html", status="already_checked_in")
@@ -14312,6 +14664,9 @@ def run_backfill():
             skipped += 1
             continue
 
+        if find_website_ticket_order(cursor, payment):
+            continue
+
         mixed_result = process_mixed_square_payment(
             cursor, payment, amount_cents, email
         )
@@ -14328,7 +14683,7 @@ def run_backfill():
 
         ticket_ids = create_ticket_from_square_payment(cursor, payment, amount_cents, email) or []
         ticket_hit = apply_ticket_sale_from_square(cursor, payment)
-        membership_hit = apply_membership_from_square(
+        membership_hit = False if (ticket_ids or ticket_hit) else apply_membership_from_square(
             cursor,
             payment,
             amount_cents,
@@ -17719,11 +18074,16 @@ def api_event_ticket_checkin():
           ON LOWER(TRIM(et.event_name)) = LOWER(TRIM(etr.event_name))
          AND LOWER(TRIM(et.ticket_type)) = LOWER(TRIM(etr.ticket_type))
         WHERE et.ticket_id IN ({placeholders})
+          AND LOWER(TRIM(COALESCE(et.status, ''))) NOT IN ('voided', 'cancelled', 'canceled') AND LOWER(TRIM(COALESCE(et.refund_status, ''))) NOT IN ('refund pending', 'pending', 'refunded', 'partially refunded')
         ORDER BY et.created_at, et.id
         """,
         ticket_ids,
     )
     rows = [dict(row) for row in cur.fetchall()]
+
+    if rows and {row["ticket_id"] for row in rows} != set(ticket_ids):
+        conn.close()
+        return {"ok": False, "error": "One or more tickets are invalid or refunded."}, 400
 
     if not rows:
         conn.close()
@@ -17756,7 +18116,7 @@ def api_event_ticket_checkin():
                 checked_in = ?,
                 status = ?,
                 checked_in_at = {checked_in_at_sql}
-            WHERE ticket_id = ?
+            WHERE ticket_id = ? AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('voided', 'cancelled', 'canceled') AND LOWER(TRIM(COALESCE(refund_status, ''))) NOT IN ('refund pending', 'pending', 'refunded', 'partially refunded')
             """,
             (save_count, checked_in, status, row["ticket_id"]),
         )
@@ -18381,9 +18741,13 @@ def admin_dashboard_revenue():
 
                 ELSE COALESCE(ticket_type, 'Ticket')
             END AS ticket_type,
-            COUNT(*) AS quantity,
-            COALESCE(SUM(amount_cents), 0) AS amount_cents
+            SUM(CASE WHEN LOWER(TRIM(COALESCE(status,''))) NOT IN ('voided','cancelled','canceled') AND LOWER(TRIM(COALESCE(refund_status,''))) NOT IN ('refunded','refund pending','pending','partially refunded') THEN 1 ELSE 0 END) AS quantity,
+            COALESCE(SUM(MAX(
+                COALESCE(amount_cents, 0)
+                - COALESCE(refunded_amount_cents, 0), 0
+            )), 0) AS amount_cents
         FROM event_tickets
+
         GROUP BY
             COALESCE(event_name, 'Unknown'),
             CASE
@@ -18434,6 +18798,9 @@ def admin_dashboard_revenue():
         amount = int(cash.get("amount_cents") or 0) / 100.0
         category = (cash.get("category") or "").strip().lower()
         notes = (cash.get("notes") or "").strip().lower()
+
+        if category == "comp":
+            amount = 0.0
 
         total_cash_revenue += amount
 
