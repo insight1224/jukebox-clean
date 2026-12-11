@@ -3225,6 +3225,24 @@ def create_ticket_from_square_payment(cursor, payment, amount_cents, email, sele
         print("[ticket-create] skip insert: missing payment_id")
         return []
 
+    # Prevent duplicate fulfillment across historical payment references.
+    cursor.execute(
+        """
+        SELECT 1 FROM event_tickets
+        WHERE payment_id = ?
+           OR SUBSTR(payment_id, 1, LENGTH(?) + 1) = ? || ':'
+        LIMIT 1
+        """,
+        (payment_id, payment_id, payment_id),
+    )
+
+    if cursor.fetchone():
+        if selected_items is not None:
+            raise ValueError("Existing tickets for mixed Square payment")
+
+        print(f"[ticket-create] Payment already recorded: {payment_id}")
+        return []
+
     billing = payment.get("billing_address", {}) or {}
     first_name = (billing.get("first_name") or "").strip()
     last_name = (billing.get("last_name") or "").strip()
