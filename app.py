@@ -16049,6 +16049,24 @@ def api_deactivate_staff_user(staff_id):
     return {"status": "ok", "staff_id": staff_id}, 200
 
 
+@app.route("/api/staff-users/<int:staff_id>/activate", methods=["POST"])
+@requires_roles("admin")
+def api_activate_staff_user(staff_id):
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE staff_users SET active = 1 WHERE id = ?",
+            (staff_id,),
+        )
+        if cursor.rowcount != 1:
+            return {"status": "error", "error": "Staff user not found."}, 404
+        conn.commit()
+        return {"status": "ok", "staff_id": staff_id}, 200
+    finally:
+        conn.close()
+
+
 @app.route("/api/business-revenue", methods=["POST"])
 @requires_auth
 def api_business_revenue():

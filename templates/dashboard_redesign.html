@@ -436,7 +436,7 @@
             {% if staff.active %}
             <button class="js-deactivate-staff" type="button" data-staff-id="{{ staff.id }}">Turn Off</button>
             {% else %}
-            <span class="badge">Off</span>
+            <button class="js-activate-staff" type="button" data-staff-id="{{ staff.id }}">Turn On</button>
             {% endif %}
           </div>
           {% else %}
@@ -2682,6 +2682,32 @@ const addNewEventButton = document.getElementById("addNewEventButton");
         }
       });
     }
+
+    document.querySelectorAll(".js-activate-staff").forEach((button) => {
+      button.addEventListener("click", async () => {
+        const staffId = button.dataset.staffId;
+        if (!staffId) return;
+
+        button.disabled = true;
+
+        try {
+          const response = await fetch(`/api/staff-users/${staffId}/activate`, {
+            method: "POST"
+          });
+
+          const result = await response.json();
+
+          if (!response.ok || result.status !== "ok") {
+            throw new Error(result.error || "Could not activate staff user.");
+          }
+
+          window.location.reload();
+        } catch (error) {
+          alert(error.message || "Could not activate staff user.");
+          button.disabled = false;
+        }
+      });
+    });
 
     document.querySelectorAll(".js-deactivate-staff").forEach((button) => {
       button.addEventListener("click", async () => {
