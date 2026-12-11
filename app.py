@@ -5428,6 +5428,16 @@ def process_mixed_square_payment(cursor, payment, amount_cents, email, dry_run=F
     order = square_retrieve_order(order_id)
     items = order.get("line_items", []) if isinstance(order, dict) else []
 
+    if (
+        order_id
+        and not items
+        and order.get("state") == "COMPLETED"
+        and amount_cents == 0
+        and (payment.get("amount_money") or {}).get("amount") == 0
+        and (payment.get("tip_money") or {}).get("amount", 0) == 0
+    ):
+        return {"status": "duplicate"}
+
     if order_id and not items:
         raise RuntimeError(
             f"Square order {order_id} has unavailable line items; "
