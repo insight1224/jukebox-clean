@@ -112,6 +112,9 @@
                     {% for attendee in attendees %}
                     <tr
                         data-attendee-id="{{ attendee['id'] }}"
+                        data-source="{{ attendee.get('source', 'attendees') }}"
+                        data-ticket-ids='{{ attendee.get("ticket_ids", []) | tojson }}'
+                        data-checked-count="{{ attendee['checked_in_count'] }}"
                         data-event-name="{{ attendee['event_name']|e }}"
                         data-customer-name="{{ attendee['name']|e }}"
                         data-ticket-type="{{ attendee['ticket_type']|e }}"
@@ -142,7 +145,7 @@
                                 <button type="button" class="btn btn-undo js-checkin" data-action="undo">Undo</button>
                                 {% endif %}
 
-                                {% if session.get("auth_role") in ["admin", "manager"] %}
+                                {% if session.get("auth_role") in ["admin", "manager"] and attendee.get("source") != "event_tickets" %}
                                 <button type="button" class="btn btn-edit-ticket js-edit-ticket">Edit</button>
                                 <button type="button" class="btn btn-delete-ticket js-delete-ticket">Delete</button>
                                 {% endif %}
@@ -345,6 +348,33 @@ document.addEventListener("click", async (event) => {
   const action = checkinButton.dataset.action;
 
   checkinButton.disabled = true;
+
+  if (row.dataset.source === "event_tickets") {
+    try {
+      const response = await fetch("/api/event-ticket-checkin", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          ticket_ids: JSON.parse(row.dataset.ticketIds),
+          action: action
+        })
+      });
+
+      const data = await response.json();
+
+      if (!response.ok || !data.ok) {
+        throw new Error(data.error || "update_failed");
+      }
+
+      window.location.reload();
+
+    } catch (error) {
+      window.alert("The check-in status could not be updated.");
+      checkinButton.disabled = false;
+    }
+
+    return;
+  }
 
   try {
     const response = await fetch(`/checkin-action/${id}`, {

@@ -8271,7 +8271,60 @@ def checkin_page():
         if selected_event:
             session["checkin_event"] = selected_event
 
-    if role == "door" and not selected_event:
+    if selected_event == "Quiet Storm Live — Neo Soul Meets R&B":
+        cursor.execute("""
+            SELECT et.ticket_id AS id,
+                   et.event_name,
+                   et.name,
+                   et.email AS customer_email,
+                   et.ticket_type,
+                   MAX(1, COALESCE(etr.guests_per_ticket, 1)) AS quantity,
+                   CASE
+                       WHEN et.checked_in = 1
+                       THEN MAX(1, COALESCE(etr.guests_per_ticket, 1))
+                       ELSE COALESCE(et.checked_in_count, 0)
+                   END AS checked_in_count,
+                   et.status
+            FROM event_tickets et
+            LEFT JOIN event_ticket_rules etr
+              ON LOWER(TRIM(et.event_name)) = LOWER(TRIM(etr.event_name))
+             AND LOWER(TRIM(et.ticket_type)) = LOWER(TRIM(etr.ticket_type))
+            WHERE TRIM(et.event_name) = ?
+              AND LOWER(TRIM(COALESCE(et.status, '')))
+                  NOT IN ('voided', 'cancelled', 'canceled')
+              AND LOWER(TRIM(COALESCE(et.refund_status, '')))
+                  NOT IN ('refund pending', 'pending', 'refunded', 'partially refunded')
+            ORDER BY et.name COLLATE NOCASE, et.id
+        """, (selected_event,))
+        grouped = {}
+
+        for row in cursor.fetchall():
+            item = dict(row)
+            key = (
+                str(item.get("name") or "").strip().lower(),
+                str(item.get("ticket_type") or "").strip().lower(),
+                str(item.get("customer_email") or "").strip().lower(),
+            )
+
+            if key not in grouped:
+                grouped[key] = dict(
+                    item,
+                    source="event_tickets",
+                    ticket_ids=[],
+                    quantity=0,
+                    checked_in_count=0,
+                )
+
+            group = grouped[key]
+            group["ticket_ids"].append(item["id"])
+            group["quantity"] += int(item["quantity"])
+            group["checked_in_count"] += min(
+                int(item["quantity"]),
+                max(0, int(item["checked_in_count"] or 0)),
+            )
+
+        attendees = list(grouped.values())
+    elif role == "door" and not selected_event:
         attendees = []
     elif selected_event:
         cursor.execute("""
@@ -8312,7 +8365,7 @@ def checkin_page():
         quantity = max(1, int(item.get("quantity") or 1))
         checked_in_count = max(0, int(item.get("checked_in_count") or 0))
 
-        if "vip" in ticket_type.lower() and quantity < 6:
+        if item.get("source") != "event_tickets" and "vip" in ticket_type.lower() and quantity < 6:
             quantity = 6
 
         checked_in_count = min(checked_in_count, quantity)
@@ -14635,7 +14688,8 @@ def checkin(ticket_id):
     normalized_ticket_id = normalized_ticket_id.split("?")[0].strip().strip("/")
     print("SCANNING:", normalized_ticket_id)
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn.execute("BEGIN IMMEDIATE")
     cursor = conn.cursor()
 
     cursor.execute(
@@ -14714,6 +14768,15 @@ def checkin(ticket_id):
         UPDATE event_tickets
         SET status = 'checked_in',
             checked_in = 1,
+            checked_in_count = MAX(1, COALESCE((
+                SELECT guests_per_ticket
+                FROM event_ticket_rules
+                WHERE LOWER(TRIM(event_name)) =
+                      LOWER(TRIM(event_tickets.event_name))
+                  AND LOWER(TRIM(ticket_type)) =
+                      LOWER(TRIM(event_tickets.ticket_type))
+                LIMIT 1
+            ), 1)),
             checked_in_at = CURRENT_TIMESTAMP
         WHERE ticket_id = ?
         """,
@@ -18237,7 +18300,13 @@ def api_event_ticket_checkin():
     if not ticket_ids:
         return {"ok": False, "error": "Ticket ID is required."}, 400
 
-    conn = sqlite3.connect(DB_PATH)
+    action = data.get("action")
+
+    if action is not None and action not in ("checkin", "undo"):
+        return {"ok": False, "error": "Invalid action."}, 400
+
+    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn.execute("BEGIN IMMEDIATE")
     conn.row_factory = sqlite3.Row
     cur = conn.cursor()
 
@@ -18247,6 +18316,8 @@ def api_event_ticket_checkin():
         SELECT et.ticket_id,
                et.event_name,
                et.ticket_type,
+              et.checked_in,
+              et.checked_in_count,
                COALESCE(etr.guests_per_ticket, 1) AS guests_per_ticket
         FROM event_tickets et
         LEFT JOIN event_ticket_rules etr
@@ -18267,6 +18338,80 @@ def api_event_ticket_checkin():
     if not rows:
         conn.close()
         return {"ok": False, "error": "Ticket not found."}, 404
+
+    if (session.get("auth_role") or "").strip().lower() == "door":
+        selected_event = (session.get("checkin_event") or "").strip()
+
+        if not selected_event or any(
+            str(row["event_name"] or "").strip() != selected_event
+            for row in rows
+        ):
+            conn.close()
+            return {
+                "ok": False,
+                "error": "Tickets do not belong to the selected event."
+            }, 403
+
+    if action in ("checkin", "undo"):
+        capacities = [
+            max(1, int(row["guests_per_ticket"] or 1))
+            for row in rows
+        ]
+
+        counts = [
+            capacity if row["checked_in"] == 1 else
+            min(capacity, max(0, int(row["checked_in_count"] or 0)))
+            for row, capacity in zip(rows, capacities)
+        ]
+
+        indexes = (
+            range(len(rows)) if action == "checkin"
+            else reversed(range(len(rows)))
+        )
+
+        for i in indexes:
+            if action == "checkin" and counts[i] < capacities[i]:
+                counts[i] += 1
+            elif action == "undo" and counts[i] > 0:
+                counts[i] -= 1
+            else:
+                continue
+
+            count = counts[i]
+            full = count >= capacities[i]
+
+            status = (
+                "checked_in" if full else
+                "partially_checked_in" if count else
+                "not_checked_in"
+            )
+
+            cur.execute("""
+                UPDATE event_tickets
+                SET checked_in_count = ?,
+                    checked_in = ?,
+                    status = ?,
+                    checked_in_at = CASE
+                        WHEN ? > 0 THEN CURRENT_TIMESTAMP
+                        ELSE NULL
+                    END
+                WHERE ticket_id = ?
+            """, (
+                count, int(full), status,
+                count, rows[i]["ticket_id"]
+            ))
+
+            break
+
+        conn.commit()
+        conn.close()
+
+        return {
+            "ok": True,
+            "checked_in_count": sum(counts),
+            "total_capacity": sum(capacities),
+            "not_checked_in_count": sum(capacities) - sum(counts),
+        }, 200
 
     remaining = requested_checked_count
     total_capacity = 0
