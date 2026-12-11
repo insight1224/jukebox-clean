@@ -163,6 +163,25 @@
 const canManageTickets = {{ (session.get("auth_role") in ["admin", "manager"]) | tojson }};
 const searchInput = document.getElementById("attendeeSearch");
 
+const attendeeBody = document.querySelector("#attendeeTable tbody");
+
+if (attendeeBody) {
+  const rows = Array.from(
+    attendeeBody.querySelectorAll("tr[data-attendee-id]")
+  );
+
+  rows.sort((a, b) =>
+    (a.dataset.customerName || "").trim().localeCompare(
+      (b.dataset.customerName || "").trim(),
+      undefined,
+      { sensitivity: "base" }
+    )
+  );
+
+  rows.forEach(row => attendeeBody.appendChild(row));
+}
+
+
 searchInput.addEventListener("input", function () {
   const q = this.value.trim().toLowerCase();
   const rows = document.querySelectorAll("#attendeeTable tbody tr");
@@ -188,7 +207,7 @@ function statusMarkup(status, checked, qty) {
   `;
 }
 
-function actionMarkup(checked, qty) {
+function actionMarkup(checked, qty, allowManage = true) {
   let html = '<div class="action-buttons">';
 
   if (checked < qty) {
@@ -199,7 +218,7 @@ function actionMarkup(checked, qty) {
     html += '<button type="button" class="btn btn-undo js-checkin" data-action="undo">Undo</button>';
   }
 
-  if (canManageTickets) {
+  if (canManageTickets && allowManage) {
     html += '<button type="button" class="btn btn-edit-ticket js-edit-ticket">Edit</button>';
     html += '<button type="button" class="btn btn-delete-ticket js-delete-ticket">Delete</button>';
   }
@@ -366,7 +385,27 @@ document.addEventListener("click", async (event) => {
         throw new Error(data.error || "update_failed");
       }
 
-      window.location.reload();
+      const checked = Number(data.checked_in_count);
+      const qty = Number(data.total_capacity);
+
+      const status = checked === 0
+        ? "Not Checked In"
+        : checked >= qty
+          ? "Checked In"
+          : "Partially Checked In";
+
+      row.dataset.checkedCount = checked;
+      row.dataset.quantity = qty;
+
+      row.querySelector(".qty-cell").textContent = qty;
+      row.querySelector(".count-cell").textContent =
+        `${checked} / ${qty}`;
+
+      row.querySelector(".status-cell").innerHTML =
+        statusMarkup(status, checked, qty);
+
+      row.querySelector(".action-cell").innerHTML =
+        actionMarkup(checked, qty, false);
 
     } catch (error) {
       window.alert("The check-in status could not be updated.");
