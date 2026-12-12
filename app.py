@@ -12595,6 +12595,10 @@ def all_women_online_sales_closed(event):
         >= ALL_WOMEN_SALES_CUTOFF
     )
 
+def quiet_storm_online_sales_closed(event):
+    return event.get("name") == "Quiet Storm Live — Neo Soul Meets R&B"
+
+
 @app.route("/tickets/checkout/<path:event_name>", methods=["POST"])
 def ticket_checkout_create(event_name):
     payload = request.get_json(silent=True) or {}
@@ -12620,6 +12624,12 @@ def ticket_checkout_create(event_name):
         return {
             "success": False,
             "error": "Online ticket sales are not available for this event.",
+        }, 400
+
+    if quiet_storm_online_sales_closed(event):
+        return {
+            "success": False,
+            "error": "Online ticket sales are closed.",
         }, 400
 
     if all_women_online_sales_closed(event):
@@ -13481,7 +13491,7 @@ def ticket_checkout_page(event_name):
             url_for("event_detail", event_name=event["name"])
         )
 
-    if all_women_online_sales_closed(event):
+    if all_women_online_sales_closed(event) or quiet_storm_online_sales_closed(event):
         return redirect(
             url_for("event_detail", event_name=event["name"])
         )
@@ -13718,7 +13728,7 @@ def event_detail(event_name):
         hero_flyer_url=hero_flyer_url,
         friday_reset_occurrences=friday_reset_occurrences,
         flash_sale_active=flash_sale_active(),
-        online_sales_closed=all_women_online_sales_closed(event),
+        online_sales_closed=(all_women_online_sales_closed(event) or quiet_storm_online_sales_closed(event)),
     )
 
 

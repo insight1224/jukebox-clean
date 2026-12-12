@@ -212,6 +212,11 @@
                 </div>
             {% endif %}
 
+            {% elif event.name == "Quiet Storm Live — Neo Soul Meets R&B" and online_sales_closed %}
+            <div class="ticket-box">
+                <h3>Online Ticket Sales Closed</h3>
+                <span class="btn disabled">Online Sales Closed</span>
+            </div>
             {% elif is_quiet_storm %}
             <div class="ticket-box">
                 <h3>General Admission</h3>
