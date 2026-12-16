@@ -807,6 +807,26 @@ def init_db():
     )
     """)
 
+    # Butta Team Reunion inventory reservations.
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS butta_team_reservations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        order_number TEXT NOT NULL,
+        ticket_type TEXT NOT NULL CHECK(ticket_type IN ('early', 'ga')),
+        quantity INTEGER NOT NULL CHECK(quantity > 0),
+        status TEXT NOT NULL DEFAULT 'Held',
+        square_payment_link_id TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(order_number, ticket_type)
+    )
+    """)
+
+    cursor.execute("""
+    CREATE INDEX IF NOT EXISTS idx_butta_team_reservations_status
+    ON butta_team_reservations(ticket_type, status)
+    """)
+
     # Saturday Spin inventory reservations.
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS saturday_spin_reservations (
@@ -1028,6 +1048,7 @@ def init_db():
     # Ensure current website events are available to the admin Events dashboard.
     # These inserts only fill missing setup/rules; owner-managed settings are not overwritten.
     admin_event_seeds = [
+        ("Durham’s Hip Hop Legends: Butta Team Reunion", "2027-02-28", "Upcoming"),
         ("All-Women Battle of the DJs", "2026-10-25", "Upcoming"),
         ("The Friday Reset", "2026-10-16", "Upcoming"),
         ("Quiet Storm Live — Neo Soul Meets R&B", "2026-12-12", "Upcoming"),
@@ -1050,6 +1071,10 @@ def init_db():
         )
 
     admin_ticket_rule_seeds = {
+        "Durham’s Hip Hop Legends: Butta Team Reunion": [
+            ("Early Bird", 1),
+            ("General Admission", 1),
+        ],
         "All-Women Battle of the DJs": [
             ("Early Bird", 1),
             ("General Admission", 1),
@@ -1305,6 +1330,8 @@ def init_db():
 
     # SEED TICKETS
     tickets = [
+        ("Durham’s Hip Hop Legends: Butta Team Reunion", "Early Bird", 15, 50),
+        ("Durham’s Hip Hop Legends: Butta Team Reunion", "General Admission", 20, 150),
         ("Quiet Storm Live — Neo Soul Meets R&B", "VIP Private Room Experience", 350, 1),
         ("Battle of the DJs Part 4", "Flash Sale General Admission", 10, 340),
         ("Battle of the DJs Part 4", "Early Bird", 15, 30),
@@ -6792,6 +6819,59 @@ Limited availability. Secure your tickets early!""",
         }
     },
 
+
+    {'id': 10,
+     'name': 'Durham’s Hip Hop Legends: Butta Team Reunion',
+     'status': 'upcoming',
+     'flyer': '/static/images/butta-team-reunion.png',
+     'description': 'Honoring the Culture. Celebrating the Legends. Join The Jukebox Lounge NC for a '
+                    'historic Butta Team Reunion celebrating Durham’s hip-hop heritage and closing out '
+                    'Black History Month.',
+     'description_long': 'Honoring the Culture. Celebrating the Legends.\n'
+                         '\n'
+                         'The Jukebox Lounge NC proudly presents Durham’s Hip Hop Legends: Butta Team '
+                         'Reunion — a special celebration closing out Black History Month and honoring '
+                         'the pioneers who helped shape Durham’s hip-hop culture.\n'
+                         '\n'
+                         'From their beginnings in 1995 to their influential years on WNCU 90.7 with '
+                         '“Straight from the Crate,” the world-famous Butta Team has left a lasting '
+                         'mark on the Bull City’s music scene.\n'
+                         '\n'
+                         'Their influence extends far beyond Durham, with Skaz Digga serving as the DJ '
+                         'for legendary hip-hop icon Big Daddy Kane and Bro Rab serving as the DJ for '
+                         "the iconic hip-hop duo Kid 'n Play. Their accomplishments are a testament to "
+                         'the talent, influence, and rich musical legacy rooted in the Bull City.\n'
+                         '\n'
+                         'Join Scotty Rock, Lil B, Skaz Digga, Bro Rab, Mike Nice, and Courtney C for '
+                         'a historic reunion celebrating more than three decades of music, culture, '
+                         'community, and legacy.\n'
+                         '\n'
+                         'Whether you grew up listening to the Butta Team or are discovering their '
+                         'influence for the first time, come celebrate the legends who helped put '
+                         'Durham hip-hop on the map.\n'
+                         '\n'
+                         'One City. One Culture. One Legendary Reunion.\n'
+                         '\n'
+                         'Be part of history as we close out Black History Month with an unforgettable '
+                         'celebration of Durham’s hip-hop heritage.\n'
+                         '\n'
+                         'Secure your tickets today. Limited Early Bird tickets are available, and '
+                         'additional event details will be announced soon.',
+     'ticket_link': '',
+     'event_datetime': 'Sunday, February 28, 2027',
+     'location': 'Pour & Sip Social Lounge — 701 W Main St, Ste 123, Durham, NC 27701',
+     'time': 'Time TBA',
+     'doors': 'TBA',
+     'ticket_label': '$15 Early Bird • $20 General Admission',
+     'map_link': 'https://www.google.com/maps/search/?api=1&query=701+W+Main+St%2C+Ste+123%2C+Durham%2C+NC+27701',
+     'early_link': '',
+     'ga_link': '',
+     'vip_link': '',
+     'booth_link': '',
+     'tickets_coming_soon': False,
+     'ticket_capacity': 200,
+     'tickets': {'early': {'price': 15, 'sold': 0, 'size': 50},
+                 'ga': {'price': 20, 'sold': 0, 'size': 150}}},
 ]
 
 
@@ -11364,6 +11444,7 @@ def square_webhook():
                     "The Saturday Spin — The Jukebox Takeover": "saturday_spin_reservations",
                     "The Friday Reset": "friday_reset_reservations",
                     "Quiet Storm Live — Neo Soul Meets R&B": "quiet_storm_room_reservations",
+                    "Durham’s Hip Hop Legends: Butta Team Reunion": "butta_team_reservations",
                 }
                 try:
                     created_ids = create_tickets_from_ticket_order(
@@ -11976,6 +12057,22 @@ def build_event_ticket_catalog(event, event_date=None):
         },
     ]
 
+    if event.get("name") == "Durham’s Hip Hop Legends: Butta Team Reunion":
+        canonical_tickets = [
+            {
+                "key": "early",
+                "name": "Early Bird",
+                "display_name": "Early Bird",
+                "description": "Limited discounted admission for one guest.",
+            },
+            {
+                "key": "ga",
+                "name": "General Admission",
+                "display_name": "General Admission",
+                "description": "General admission for one guest.",
+            },
+        ]
+
     # Battle of the DJs Part 4 — online ticket sales are closed.
     # Door admission is $20, payable at the venue only.
     if event.get("name") == "Battle of the DJs Part 4":
@@ -12185,6 +12282,16 @@ def build_event_ticket_catalog(event, event_date=None):
             sold = int(cursor.fetchone()[0] or 0)
 
             active_reservations = 0
+
+            if event["name"] == "Durham’s Hip Hop Legends: Butta Team Reunion":
+                cursor.execute("""
+                    SELECT COALESCE(SUM(quantity), 0)
+                    FROM butta_team_reservations
+                    WHERE ticket_type = ?
+                      AND status = 'Held'
+                """, (ticket["key"],))
+                active_reservations = int(cursor.fetchone()[0] or 0)
+
             if (
                 event["name"] == "Quiet Storm Live — Neo Soul Meets R&B"
                 and ticket["key"] == "private_room"
@@ -12478,12 +12585,14 @@ def ticket_order_complete():
                             "The Saturday Spin — The Jukebox Takeover",
                             "The Friday Reset",
                             "Quiet Storm Live — Neo Soul Meets R&B",
+                            "Durham’s Hip Hop Legends: Butta Team Reunion",
                         ):
                             reservation_table = {
                                 "Battle of the DJs Part 4": "part4_ticket_reservations",
                                 "The Saturday Spin — The Jukebox Takeover": "saturday_spin_reservations",
                                 "The Friday Reset": "friday_reset_reservations",
                                 "Quiet Storm Live — Neo Soul Meets R&B": "quiet_storm_room_reservations",
+                                "Durham’s Hip Hop Legends: Butta Team Reunion": "butta_team_reservations",
                             }[ticket_order["event_name"]]
                             cursor.execute(
                                 f"""
@@ -12721,7 +12830,10 @@ def ticket_checkout_create(event_name):
     total_ticket_quantity = 0
 
     # Part 4: reject duplicate ticket types before processing checkout.
-    if event["name"] == "Battle of the DJs Part 4":
+    if event["name"] in (
+        "Battle of the DJs Part 4",
+        "Durham’s Hip Hop Legends: Butta Team Reunion",
+    ):
         seen_ticket_keys = set()
 
         for requested in requested_tickets:
@@ -12835,6 +12947,56 @@ def ticket_checkout_create(event_name):
     cursor = conn.cursor()
 
     try:
+        if event["name"] == "Durham’s Hip Hop Legends: Butta Team Reunion":
+            cursor.execute("BEGIN IMMEDIATE")
+
+            for ticket in validated_tickets:
+                cursor.execute("""
+                    SELECT max_quantity
+                    FROM ticket_types
+                    WHERE event_name = ?
+                      AND ticket_name = ?
+                    LIMIT 1
+                """, (event["name"], ticket["name"]))
+
+                capacity_row = cursor.fetchone()
+                if capacity_row is None:
+                    raise ValueError("Ticket inventory is unavailable.")
+
+                capacity = int(capacity_row[0] or 0)
+
+                cursor.execute("""
+                    SELECT COUNT(*)
+                    FROM event_tickets
+                    WHERE event_name = ?
+                      AND ticket_type = ?
+                      AND UPPER(COALESCE(payment_id, '')) NOT LIKE 'FREE_TEST_%'
+                      AND UPPER(COALESCE(payment_id, '')) NOT LIKE 'TEST_%'
+                """, (event["name"], ticket["name"]))
+
+                sold = int(cursor.fetchone()[0] or 0)
+
+                cursor.execute("""
+                    SELECT COALESCE(SUM(quantity), 0)
+                    FROM butta_team_reservations
+                    WHERE ticket_type = ?
+                      AND status = 'Held'
+                """, (ticket["key"],))
+
+                held = int(cursor.fetchone()[0] or 0)
+                remaining = max(0, capacity - sold - held)
+
+                if ticket["quantity"] > remaining:
+                    raise ValueError(
+                        f'Only {remaining} {ticket["display_name"]} ticket(s) remain.'
+                    )
+
+                cursor.execute("""
+                    INSERT INTO butta_team_reservations
+                        (order_number, ticket_type, quantity, status)
+                    VALUES (?, ?, ?, 'Held')
+                """, (order_number, ticket["key"], ticket["quantity"]))
+
         if event["name"] == "Quiet Storm Live — Neo Soul Meets R&B":
             room_requested = sum(
                 ticket["quantity"]
@@ -12883,6 +13045,7 @@ def ticket_checkout_create(event_name):
                 "The Saturday Spin — The Jukebox Takeover": "saturday_spin_reservations",
                 "The Friday Reset": "friday_reset_reservations",
                 "Quiet Storm Live — Neo Soul Meets R&B": "quiet_storm_room_reservations",
+                "Durham’s Hip Hop Legends: Butta Team Reunion": "butta_team_reservations",
             }[event["name"]]
             cursor.execute("BEGIN IMMEDIATE")
 
@@ -13335,6 +13498,18 @@ def ticket_checkout_create(event_name):
 
     if not square_response.ok:
         if (
+            event["name"] == "Durham’s Hip Hop Legends: Butta Team Reunion"
+            and square_response.status_code in (400, 401, 403, 404, 422)
+        ):
+            cursor.execute("""
+                UPDATE butta_team_reservations
+                SET status = 'Released',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE order_number = ?
+                  AND status = 'Held'
+            """, (order_number,))
+
+        if (
             event["name"] == "Quiet Storm Live — Neo Soul Meets R&B"
             and square_response.status_code in (400, 401, 403, 404, 422)
         ):
@@ -13428,12 +13603,14 @@ def ticket_checkout_create(event_name):
         "The Saturday Spin — The Jukebox Takeover",
         "The Friday Reset",
         "Quiet Storm Live — Neo Soul Meets R&B",
+        "Durham’s Hip Hop Legends: Butta Team Reunion",
     ):
         reservation_table = {
             "Battle of the DJs Part 4": "part4_ticket_reservations",
             "The Saturday Spin — The Jukebox Takeover": "saturday_spin_reservations",
             "The Friday Reset": "friday_reset_reservations",
             "Quiet Storm Live — Neo Soul Meets R&B": "quiet_storm_room_reservations",
+            "Durham’s Hip Hop Legends: Butta Team Reunion": "butta_team_reservations",
         }[event["name"]]
         cursor.execute(
             f"""
@@ -13594,6 +13771,11 @@ def event_detail(event_name):
             ("Premium VIP Section", "premium_vip"),
             ("DJ VIP Section", "booth"),
         ]
+    elif event["name"] == "Durham’s Hip Hop Legends: Butta Team Reunion":
+        canonical = [
+            ("Early Bird", "early"),
+            ("General Admission", "ga"),
+        ]
     elif event["name"] == "The Friday Reset":
         canonical = [("General Admission", "ga")]
     else:
@@ -13608,6 +13790,7 @@ def event_detail(event_name):
     # Share pricing, inventory and expiration with checkout.
     shared_catalog = {}
     if event["name"] in (
+        "Durham’s Hip Hop Legends: Butta Team Reunion",
         "Battle of the DJs Part 4",
         "The Saturday Spin — The Jukebox Takeover",
     ):

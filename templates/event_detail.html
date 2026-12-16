@@ -36,6 +36,18 @@
         {% if is_quiet_storm %}
         <p class="event-subtitle">{{ event.description }}</p>
         {% endif %}
+        {% if event.name == "Durham’s Hip Hop Legends: Butta Team Reunion" %}
+        <div class="event-long-description" style="text-align: left; line-height: 1.7; margin: 24px 0;">
+            {% for paragraph in event.description_long.split('\n\n') %}
+            {% if loop.first or paragraph == "One City. One Culture. One Legendary Reunion." %}
+            <p style="margin-bottom: 16px;"><strong>{{ paragraph }}</strong></p>
+            {% else %}
+            <p style="margin-bottom: 16px;">{{ paragraph }}</p>
+            {% endif %}
+            {% endfor %}
+        </div>
+        {% endif %}
+
         <div class="event-info">
             <div class="info-block">
                 <p>📍 <strong>Location</strong></p>
