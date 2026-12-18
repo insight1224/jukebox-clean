@@ -15426,6 +15426,22 @@ def admin_dashboard_redesign_redirect():
 def admin_dashboard_redesign():
     metrics, events, dashboard_preview_summary = get_live_dashboard_data()
 
+    # Exclude expired Friday Reset dates from the main lineup.
+    events = [
+        event for event in events
+        if (
+            (event.get("name") or "").strip().lower()
+            != "the friday reset"
+            or (
+                parse_event_date_value(event.get("date"))
+                is not None
+                and parse_event_date_value(event.get("date"))
+                >= date.today()
+            )
+        )
+    ]
+
+
     # VIP email count is distinct active addresses. The event count stays
     # aligned with the upcoming lineup rendered on this page.
     conn = sqlite3.connect(DB_PATH)
