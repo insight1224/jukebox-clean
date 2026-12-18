@@ -8167,6 +8167,26 @@ def events():
         if event.get("status") == "past"
     ]
 
+    def past_event_sort_date(event):
+        if event.get("name") == "The Friday Reset":
+            return FRIDAY_RESET_START_DATE
+
+        event_date = event.get("event_datetime", "").strip()
+
+        for date_format in (
+            "%A, %B %d, %Y",
+            "%B %d, %Y",
+            "%Y-%m-%d",
+        ):
+            try:
+                return datetime.strptime(event_date, date_format).date()
+            except ValueError:
+                continue
+
+        return date.max
+
+    past_events.sort(key=past_event_sort_date)
+
     per_page = 6
     total_pages = max(1, (len(past_events) + per_page - 1) // per_page)
     past_page = request.args.get("past_page", 1, type=int)
