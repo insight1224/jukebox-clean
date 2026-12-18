@@ -6703,7 +6703,7 @@ Ages 30+.""",
     {
         "id": 7,
         "name": "Quiet Storm Live — Neo Soul Meets R&B",
-        "status": "upcoming",
+        "status": "past",
         "flyer": "/static/images/quiet-storm-december-2026.jpg",
         "description": """The Jukebox Lounge NC presents Quiet Storm Live at Pour & Sip Social Lounge — an intimate, grown-and-sexy evening of live Neo Soul and R&B featuring Jenelle 4Real and Devin D, with live music by Vibe Band Muzik.""",
         "description_long": """Experience an intimate evening of soulful sounds, smooth R&B, and unforgettable live music.
@@ -8162,9 +8162,25 @@ def events():
         if event.get("name") not in featured_names
     ]
 
+    past_events = [
+        event for event in events_list
+        if event.get("status") == "past"
+    ]
+
+    per_page = 6
+    total_pages = max(1, (len(past_events) + per_page - 1) // per_page)
+    past_page = request.args.get("past_page", 1, type=int)
+    past_page = max(1, min(past_page, total_pages))
+
+    start = (past_page - 1) * per_page
+    paginated_past_events = past_events[start:start + per_page]
+
     return render_template(
         "events.html",
         events=events_list,
+        past_events=paginated_past_events,
+        past_page=past_page,
+        total_past_pages=total_pages,
         event_votes=event_votes,
         vinyl_options=[
             "Grown and Sexy Ball",

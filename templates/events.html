@@ -83,7 +83,7 @@
     </form>
   </section>
 
-  <section class="events-list-section past-events-refresh">
+  <section id="past-events" class="events-list-section past-events-refresh">
     <div class="events-section-heading">
       <p class="events-kicker">Past Events</p>
       <h2>Previous Vibes</h2>
@@ -91,7 +91,7 @@
     </div>
 
     <div class="events-refresh-grid">
-      {% for event in events %}
+      {% for event in past_events %}
       {% if event.status == "past" %}
       {% if event.name == "Battle of the DJs Part Two" %}
       <a
@@ -124,6 +124,36 @@
       {% endif %}
       {% endfor %}
     </div>
+
+    {% if total_past_pages > 1 %}
+    <nav aria-label="Past events pagination"
+         style="display:flex;justify-content:center;align-items:center;flex-wrap:wrap;gap:10px;margin:30px 0 10px;">
+
+      {% if past_page > 1 %}
+      <a href="{{ url_for('events', past_page=past_page-1) }}#past-events"
+         style="padding:10px 16px;border:1px solid #c5a059;border-radius:6px;color:#c5a059;text-decoration:none;">
+        &laquo; Previous
+      </a>
+      {% endif %}
+
+      {% for page in range(1, total_past_pages + 1) %}
+      <a href="{{ url_for('events', past_page=page) }}#past-events"
+         {% if page == past_page %}aria-current="page"{% endif %}
+         style="padding:10px 16px;border:1px solid #c5a059;border-radius:6px;text-decoration:none;{% if page == past_page %}background:#c5a059;color:#111;font-weight:bold;{% else %}color:#c5a059;{% endif %}">
+        {{ page }}
+      </a>
+      {% endfor %}
+
+      {% if past_page < total_past_pages %}
+      <a href="{{ url_for('events', past_page=past_page+1) }}#past-events"
+         style="padding:10px 16px;border:1px solid #c5a059;border-radius:6px;color:#c5a059;text-decoration:none;">
+        Next &raquo;
+      </a>
+      {% endif %}
+
+    </nav>
+    {% endif %}
+
   </section>
 
 </section>
