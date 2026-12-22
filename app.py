@@ -3710,7 +3710,7 @@ def log_square_payment(cursor, payment_id, category, amount_cents, tip_cents=0):
     )
 
 
-def verify_website_payment_total(ticket_order, payment):
+def verify_website_payment_total(ticket_order, payment, square_order=None):
     order_id = str(ticket_order.get("square_order_id") or "").strip()
     payment_id = str(payment.get("id") or "").strip()
 
@@ -3720,36 +3720,107 @@ def verify_website_payment_total(ticket_order, payment):
     if payment.get("order_id") != order_id:
         raise ValueError("Payment does not belong to website order")
 
+    if (
+        (payment.get("refunded_money") or {}).get("amount", 0) != 0
+        or payment.get("refund_ids")
+    ):
+        raise ValueError("Refunded payment requires fulfillment review")
+
     recorded_id = str(ticket_order.get("square_payment_id") or "").strip()
 
     if recorded_id and recorded_id != payment_id:
         raise ValueError("Website order already has another payment")
 
-    # Retrieve current order information, not a stale cached order.
-    _square_order_cache.pop(order_id, None)
-    order = square_retrieve_order(order_id)
+    # Retrieve fresh information unless already verified by the caller.
+    if square_order is None:
+        _square_order_cache.pop(order_id, None)
+        square_order = square_retrieve_order(order_id)
+
+    order = square_order or {}
 
     total = order.get("total_money") or {}
     amount = payment.get("amount_money") or {}
     tenders = order.get("tenders") or []
 
-    if (
-        order.get("state") != "COMPLETED"
-        or payment.get("status") != "COMPLETED"
-        or total.get("currency") != "USD"
-        or amount.get("currency") != "USD"
-        or type(total.get("amount")) is not int
-        or total["amount"] <= 0
-        or total["amount"] != amount.get("amount")
-        or len(tenders) != 1
-        or tenders[0].get("payment_id") != payment_id
-    ):
+    failures = []
+
+    if order.get("state") != "COMPLETED":
+        failures.append("order_state=" + str(order.get("state")))
+
+    if payment.get("status") != "COMPLETED":
+        failures.append("payment_status=" + str(payment.get("status")))
+
+    if total.get("currency") != "USD":
+        failures.append("order_currency_mismatch")
+
+    if amount.get("currency") != "USD":
+        failures.append("payment_currency_mismatch")
+
+    if type(total.get("amount")) is not int or total["amount"] <= 0:
+        failures.append("invalid_order_total")
+
+    if total.get("amount") != amount.get("amount"):
+        failures.append("payment_total_mismatch")
+
+    if len(tenders) != 1:
+        failures.append("tender_count=" + str(len(tenders)))
+    elif tenders[0].get("payment_id") != payment_id:
+        failures.append("tender_payment_mismatch")
+
+    if failures:
+        print(
+            "[website-payment-validation]",
+            ticket_order.get("order_number"),
+            ", ".join(failures),
+            flush=True,
+        )
         raise ValueError("Website payment requires reconciliation")
 
     return True
 
 
-def create_tickets_from_ticket_order(cursor, ticket_order, payment):
+def retrieve_verified_website_order(ticket_order, payment):
+    order_id = str(ticket_order.get("square_order_id") or "").strip()
+    payment_id = str(payment.get("id") or "").strip()
+
+    if (
+        not order_id
+        or not payment_id
+        or payment.get("order_id") != order_id
+        or payment.get("status") != "COMPLETED"
+    ):
+        raise ValueError("Invalid website payment reference")
+
+    for attempt in range(3):
+        _square_order_cache.pop(order_id, None)
+        order = square_retrieve_order(order_id) or {}
+
+        try:
+            verify_website_payment_total(
+                ticket_order, payment, order
+            )
+            return order
+
+        except ValueError:
+            temporary = (
+                not order
+                or order.get("state") == "OPEN"
+            )
+
+            if not temporary or attempt == 2:
+                raise
+
+            print(
+                "[website-payment-retry]",
+                ticket_order.get("order_number"),
+                "attempt", attempt + 1,
+                flush=True,
+            )
+
+            time.sleep(2)
+
+
+def create_tickets_from_ticket_order(cursor, ticket_order, payment, square_order=None):
     """
     Convert one paid website ticket order into individual event_tickets rows.
 
@@ -3757,7 +3828,7 @@ def create_tickets_from_ticket_order(cursor, ticket_order, payment):
     duplicate tickets that were already created for the Square payment.
     """
     if not ticket_order or not payment:
-        return []
+        raise ValueError("Missing website ticket fulfillment data")
 
     payment_id = str(payment.get("id") or "").strip()
     event_name = str(ticket_order.get("event_name") or "").strip()
@@ -3770,7 +3841,7 @@ def create_tickets_from_ticket_order(cursor, ticket_order, payment):
     ).strip().lower()
 
     if not payment_id or not event_name or not customer_email:
-        return []
+        raise ValueError("Missing website ticket fulfillment data")
 
     try:
         selected_tickets = json.loads(
@@ -3780,7 +3851,7 @@ def create_tickets_from_ticket_order(cursor, ticket_order, payment):
         selected_tickets = []
 
     if not isinstance(selected_tickets, list) or not selected_tickets:
-        return []
+        raise ValueError("Missing website ticket fulfillment data")
 
 
     payment_amount = (payment.get("amount_money") or {}).get("amount")
@@ -3794,7 +3865,7 @@ def create_tickets_from_ticket_order(cursor, ticket_order, payment):
     ):
         raise ValueError("Invalid completed website payment amount")
 
-    verify_website_payment_total(ticket_order, payment)
+    verify_website_payment_total(ticket_order, payment, square_order)
 
     quoted_prices = []
 
@@ -3964,13 +4035,15 @@ def create_tickets_from_ticket_order(cursor, ticket_order, payment):
     recorded_count, recorded_amount = cursor.fetchone()
 
     if (
-        recorded_count == len(quoted_prices)
-        and recorded_amount == payment_amount
+        recorded_count != len(quoted_prices)
+        or recorded_amount != payment_amount
     ):
-        log_square_payment(
-            cursor, payment_id, "ticket",
-            payment_amount, square_tip_cents(payment)
-        )
+        raise ValueError("Website ticket fulfillment totals do not match")
+
+    log_square_payment(
+        cursor, payment_id, "ticket",
+        payment_amount, square_tip_cents(payment)
+    )
 
     return created_ticket_ids
 
@@ -4463,8 +4536,12 @@ def square_retrieve_order(order_id):
     if not SQUARE_ACCESS_TOKEN or not order_id:
         return {}
 
-    if order_id in _square_order_cache:
-        return _square_order_cache[order_id]
+    cached_order = _square_order_cache.get(order_id)
+
+    if cached_order and cached_order.get("state") == "COMPLETED":
+        return cached_order
+
+    _square_order_cache.pop(order_id, None)
 
     endpoint = f"{square_base_url()}/v2/orders/{order_id}"
     req = urlrequest.Request(
@@ -4481,7 +4558,7 @@ def square_retrieve_order(order_id):
         with urlrequest.urlopen(req, timeout=20) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
             order = payload.get("order", {}) or {}
-            if order:
+            if order.get("state") == "COMPLETED":
                 _square_order_cache[order_id] = order
             return order
     except urlerror.HTTPError as exc:
@@ -10684,6 +10761,87 @@ def finish_mixed_ticket_email(cursor, ticket_id, token,
     return True
 
 
+def send_website_ticket_email(cursor, payment_id, customer_email,
+                              event_title, event_date=None):
+    conn = cursor.connection
+    claims = []
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        cursor.execute("""
+            SELECT ticket_id, ticket_email_sent_at,
+                   COALESCE(refunded_amount_cents, 0),
+                   LOWER(COALESCE(refund_status, 'Not Refunded')),
+                   LOWER(COALESCE(status, ''))
+            FROM event_tickets
+            WHERE payment_id = ?
+               OR substr(payment_id, 1, length(?) + 1) = ? || ':'
+        """, (payment_id, payment_id, payment_id))
+
+        rows = cursor.fetchall()
+
+        if not rows or any(
+            row[2] != 0
+            or row[3] != "not refunded"
+            or row[4] not in ("not_checked_in", "checked_in")
+            for row in rows
+        ):
+            conn.rollback()
+            return False
+
+        for ticket_id, sent_at, _, _, _ in rows:
+            if sent_at:
+                continue
+
+            token = claim_mixed_ticket_email(
+                cursor, payment_id, ticket_id
+            )
+
+            if not token:
+                conn.rollback()
+                return False
+
+            claims.append((ticket_id, token))
+
+        conn.commit()
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    if not claims:
+        return True
+
+    try:
+        delivered = send_tickets_email_bundle(
+            cursor, payment_id, customer_email,
+            event_title, event_date
+        )
+    except Exception:
+        delivered = False
+        traceback.print_exc()
+
+    try:
+        if not delivered:
+            conn.rollback()
+
+        for ticket_id, token in claims:
+            if not finish_mixed_ticket_email(
+                cursor, ticket_id, token,
+                "sent" if delivered else "needs_review",
+                None if delivered else "Email delivery not confirmed"
+            ):
+                raise RuntimeError("Website email claim finalization failed")
+
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+    return delivered
+
+
 def send_mixed_payment_tickets(cursor, payment_id):
     payment_id = (payment_id or "").strip()
 
@@ -11483,8 +11641,34 @@ def square_webhook():
                     "Durham’s Hip Hop Legends: Butta Team Reunion": "butta_team_reservations",
                 }
                 try:
+                    # Release the webhook log transaction before
+                    # contacting Square or waiting for verification.
+                    conn.commit()
+
+                    payment = square_retrieve_payment(payment_id) or {}
+
+                    if payment.get("id") != payment_id:
+                        raise ValueError("Current Square payment unavailable")
+
+                    verified_order = retrieve_verified_website_order(
+                        website_order, payment
+                    )
+
+                    cursor.execute("BEGIN IMMEDIATE")
+                    cursor.execute(
+                        "SELECT * FROM ticket_orders WHERE order_number = ?",
+                        (order_number,),
+                    )
+                    current_order = cursor.fetchone()
+
+                    if current_order is None:
+                        raise ValueError("Website ticket order not found")
+
+                    website_order = dict(current_order)
+
                     created_ids = create_tickets_from_ticket_order(
-                        cursor, website_order, payment
+                        cursor, website_order, payment,
+                        square_order=verified_order
                     )
                     cursor.execute(
                         """
@@ -11523,7 +11707,7 @@ def square_webhook():
 
                 if not website_order.get("confirmation_email_sent_at"):
                     try:
-                        email_sent = send_tickets_email_bundle(
+                        email_sent = send_website_ticket_email(
                             cursor,
                             payment_id,
                             website_order["customer_email"],
@@ -12583,14 +12767,38 @@ def ticket_order_complete():
 
                     if square_payment_status == "COMPLETED":
                         try:
+                            verified_order = retrieve_verified_website_order(
+                                ticket_order, payment
+                            )
+
+                            cursor.execute("BEGIN IMMEDIATE")
+                            cursor.execute(
+                                "SELECT * FROM ticket_orders WHERE order_number = ?",
+                                (order_number,),
+                            )
+                            current_order = cursor.fetchone()
+
+                            if current_order is None:
+                                raise ValueError("Website ticket order not found")
+
+                            ticket_order = dict(current_order)
+
                             created_ticket_ids = create_tickets_from_ticket_order(
-                                cursor, ticket_order, payment
+                                cursor, ticket_order, payment,
+                                square_order=verified_order
                             )
                         except Exception:
                             conn.rollback()
                             conn.close()
                             traceback.print_exc()
-                            return "Payment received. Ticket confirmation requires review. Please contact support.", 503
+                            return render_template(
+                                "ticket_order_complete.html",
+                                order=ticket_order,
+                                selected_tickets=selected_tickets,
+                                created_tickets=[],
+                                payment_confirmed=False,
+                                confirmation_pending=True,
+                            ), 503
 
                         payment_confirmed = True
 
@@ -12684,14 +12892,19 @@ def ticket_order_complete():
                         if not ticket_order.get(
                             "confirmation_email_sent_at"
                         ):
-                            email_sent = send_tickets_email_bundle(
-                                cursor,
-                                payment_id,
-                                ticket_order.get("customer_email"),
-                                ticket_order.get("event_name")
-                                or "The Jukebox Lounge NC",
-                                ticket_order.get("event_date"),
-                            )
+                            try:
+                                email_sent = send_website_ticket_email(
+                                    cursor,
+                                    payment_id,
+                                    ticket_order.get("customer_email"),
+                                    ticket_order.get("event_name")
+                                    or "The Jukebox Lounge NC",
+                                    ticket_order.get("event_date"),
+                                )
+                            except Exception:
+                                conn.rollback()
+                                email_sent = False
+                                traceback.print_exc()
 
                             if email_sent:
                                 cursor.execute(

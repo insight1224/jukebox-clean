@@ -166,10 +166,16 @@
         <h1>Your Tickets Are Ready</h1>
 
         <p class="ticket-complete-intro">
-          Thank you, {{ order.customer_name }}. Your payment was confirmed
-          and your individual QR tickets have been emailed to
-          <strong>{{ order.customer_email }}</strong>.
-        </p>
+          Thank you, {{ order.customer_name }}. Your payment was confirmed.
+                {% if order.confirmation_email_sent_at %}
+                Your individual QR tickets have been sent to
+                {{ order.customer_email }}.
+                {% else %}
+                Your tickets have been generated, but email delivery has
+                not yet been confirmed. Please do not purchase again.
+                Keep your order number for assistance.
+                {% endif %}
+            </p>
 
         <div class="ticket-order-details">
           <div class="ticket-order-detail">
@@ -237,8 +243,9 @@
         <h1>We’re Confirming Your Payment</h1>
 
         <p class="ticket-complete-intro">
-          Your order was found, but Square has not reported the payment as
-          completed yet. Please wait a moment and refresh this page.
+          We are verifying your payment and preparing your tickets.
+Please keep this page open. We will automatically check for
+confirmation. Do not purchase your tickets again.
         </p>
 
         <div class="ticket-complete-actions">
@@ -267,6 +274,28 @@
 {% if order and payment_confirmed %}
 <script>
   sessionStorage.removeItem("jukeboxPendingTicketOrder");
+</script>
+{% endif %}
+
+{% if order and not payment_confirmed %}
+<script>
+(function () {
+    const key = "ticket-confirmation-retries:" + {{ order.order_number | tojson }};
+    const attempts = Number(sessionStorage.getItem(key) || 0);
+
+    if (attempts < 12) {
+        setTimeout(function () {
+            sessionStorage.setItem(key, String(attempts + 1));
+            window.location.reload();
+        }, 5000);
+    }
+})();
+</script>
+{% elif order and payment_confirmed %}
+<script>
+sessionStorage.removeItem(
+    "ticket-confirmation-retries:" + {{ order.order_number | tojson }}
+);
 </script>
 {% endif %}
 {% endblock %}
