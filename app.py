@@ -3744,7 +3744,7 @@ def verify_website_payment_total(ticket_order, payment, square_order=None):
 
     failures = []
 
-    if order.get("state") != "COMPLETED":
+    if order.get("state") not in ("OPEN", "COMPLETED"):
         failures.append("order_state=" + str(order.get("state")))
 
     if payment.get("status") != "COMPLETED":
